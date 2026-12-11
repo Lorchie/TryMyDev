@@ -7,8 +7,8 @@ import { promisify } from 'util'
 import type { WindowInfo } from '../overlay/agent'
 import { Journal, type JournalSnapshot } from '../overlay/journal'
 import { redactText } from '../overlay/redact'
-import { readLogTail, reportArchive, reportFileName, type ReportData, type ReportSource } from '../overlay/report'
-import type { AppDriver } from './drive'
+import { pullSnapshot, readLogTail, reportPage, reportFileName, type ReportData, type ReportSource } from '../overlay/report'
+import type { AppDriver, Navigation } from './drive'
 import { ANDROID_ID } from './manifest'
 import { buildEnv, killTree, spawnTool, type RunContext, type Toolchain } from './proc'
 import { AVD_NAME, ensureEmulator, ensurePlatformTools } from './runtimes/android'
@@ -58,11 +58,15 @@ export function shellQuote(value: string): string {
 // ── adb ───────────────────────────────────────────────────────────────────────
 
 export class Adb {
-  constructor(
-    readonly bin: string,
-    private readonly ctx: RunContext,
-    readonly serial?: string
-  ) {}
+  readonly bin: string
+  private readonly ctx: RunContext
+  readonly serial?: string
+
+  constructor(bin: string, ctx: RunContext, serial?: string) {
+    this.bin = bin
+    this.ctx = ctx
+    this.serial = serial
+  }
 
   on(serial: string): Adb {
     return new Adb(this.bin, this.ctx, serial)
@@ -449,7 +453,11 @@ export class LogcatJournal {
   private pending: { level: string; tag: string; lines: string[] } | undefined
   private timer: NodeJS.Timeout | undefined
 
-  constructor(private readonly journal: Journal) {}
+  private readonly journal: Journal
+
+  constructor(journal: Journal) {
+    this.journal = journal
+  }
 
   line(text: string): void {
     const m = LOGCAT.exec(text)
@@ -625,11 +633,15 @@ export function inputText(value: string): string[] {
 export class AndroidDriver implements AppDriver {
   private refs = new Map<string, UiNode>()
 
-  constructor(
-    private readonly launch: AndroidLaunch,
-    private readonly label: string,
-    private readonly report_: ReportSource | undefined
-  ) {}
+  private readonly launch: AndroidLaunch
+  private readonly label: string
+  private readonly report_: ReportSource | undefined
+
+  constructor(launch: AndroidLaunch, label: string, report_: ReportSource | undefined) {
+    this.launch = launch
+    this.label = label
+    this.report_ = report_
+  }
 
   close(): void {
     /* the device stays; stopAndroid ends the session */
@@ -673,6 +685,26 @@ export class AndroidDriver implements AppDriver {
     this.act(`Tapped ${roleOf(node)} ${JSON.stringify((node.password ? '' : node.text) || node.desc || node.id)}`)
     await sleep(500)
     return 1
+  }
+
+  async hover(): Promise<number> {
+    throw new Error('A touch screen has no pointer to hover with: tap or long-press instead.')
+  }
+
+  async select(): Promise<{ window: number; chosen: string }> {
+    throw new Error('On Android, tap the list to open it, take a snapshot, and tap the option.')
+  }
+
+  async navigate(action: Navigation): Promise<number> {
+    if (action !== 'back') throw new Error(`Android has no "${action}": use back, or tap what the application offers.`)
+    await this.adb.shell(['input', 'keyevent', '4'])
+    this.act('Pressed Back')
+    await sleep(500)
+    return 1
+  }
+
+  async upload(): Promise<number> {
+    throw new Error('Files cannot be given to an Android application from here: pick them on the device.')
   }
 
   async type(ref: string, value: string, submit: boolean): Promise<number> {
@@ -743,7 +775,7 @@ export class AndroidDriver implements AppDriver {
     const text = redactText(description.slice(0, 10_000), this.launch.journal.context)
     const path = join(dirname(log), 'reports', reportFileName(this.label, data.at))
     await mkdir(dirname(path), { recursive: true })
-    await writeFile(path, reportArchive(data, text, screenshot ? await this.png().catch(() => undefined) : undefined))
+    await writeFile(path, reportPage(data, text, screenshot ? await this.png().catch(() => undefined) : undefined))
     return path
   }
 
@@ -763,7 +795,8 @@ export class AndroidDriver implements AppDriver {
       at: Date.now(),
       environment,
       journal: this.launch.journal.snapshot(),
-      log: this.report_?.log ? await readLogTail(this.report_.log, this.launch.journal.context) : []
+      log: this.report_?.log ? await readLogTail(this.report_.log, this.launch.journal.context) : [],
+      pull: pullSnapshot(this.report_)
     }
   }
 

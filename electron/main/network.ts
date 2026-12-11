@@ -5,6 +5,8 @@ import { pipeline } from 'stream/promises'
 
 export interface RequestOptions {
   headers?: Record<string, string>
+  method?: 'GET' | 'POST'
+  body?: string
   signal?: AbortSignal
   /** How long the answer may take. */
   answerMs?: number
@@ -48,7 +50,7 @@ function deadline(
 
 /** Chromium's own cache stays out of it: a branch check must reach GitHub, conditionally. */
 function fetchInit(options: RequestOptions, signal: AbortSignal): Parameters<typeof net.fetch>[1] {
-  return { headers: options.headers, signal, cache: 'no-store' } as Parameters<typeof net.fetch>[1]
+  return { method: options.method, body: options.body, headers: options.headers, signal, cache: 'no-store' } as Parameters<typeof net.fetch>[1]
 }
 
 /** The reason of our own timer, rather than the bare abort error it causes. */

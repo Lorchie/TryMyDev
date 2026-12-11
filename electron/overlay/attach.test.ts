@@ -226,14 +226,14 @@ describe('bug report', () => {
 
     stubDialog.savePath = undefined
     assert.equal(await invoke(view, 'overlay:report:save', { description: 'It froze', screenshot: true }), null)
-    assert.match(stubDialog.asked.at(-1)!.defaultPath, /bug-report-app-main-\d{8}-\d{6}\.zip$/)
+    assert.match(stubDialog.asked.at(-1)!.defaultPath, /bug-report-app-main-\d{8}-\d{6}\.html$/)
 
-    const path = join(dir, 'report.zip')
+    const path = join(dir, 'report.html')
     stubDialog.savePath = path
-    assert.equal(await invoke(view, 'overlay:report:save', { description: 'It froze', screenshot: false }), 'report.zip')
-    const archive = readFileSync(path)
-    assert.ok(archive.includes('report.md') && archive.includes('logs.txt'))
-    assert.ok(!archive.includes('screenshot.png'), 'the tester left the screenshot out')
+    assert.equal(await invoke(view, 'overlay:report:save', { description: 'It froze', screenshot: false }), 'report.html')
+    const html = readFileSync(path, 'utf-8')
+    assert.ok(html.startsWith('<!doctype html>') && html.includes('It froze'))
+    assert.ok(!html.includes('<img'), 'the tester left the screenshot out')
 
     await invoke(view, 'overlay:report:show')
     assert.equal(stubShell.shown.at(-1), path)
@@ -241,12 +241,12 @@ describe('bug report', () => {
 
   it('saves nothing before a report was prepared, or after it was closed', async () => {
     const { view } = attached()
-    stubDialog.savePath = join(dir, 'never.zip')
+    stubDialog.savePath = join(dir, 'never.html')
     assert.equal(await invoke(view, 'overlay:report:save', { description: 'x' }), null)
     await invoke(view, 'overlay:report:start')
     send(view, 'overlay:report:close')
     assert.equal(await invoke(view, 'overlay:report:save', { description: 'x' }), null)
     assert.equal(await invoke(view, 'overlay:report:preview', 'x'), '')
-    assert.ok(!existsSync(join(dir, 'never.zip')))
+    assert.ok(!existsSync(join(dir, 'never.html')))
   })
 })

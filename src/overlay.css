@@ -98,21 +98,40 @@ body.dragging #toggle {
 }
 
 body[data-view='menu'] #menu,
+body[data-view='pull'] #pull,
 body[data-view='report'] #report,
 body[data-view='saved'] #saved {
   display: block;
 }
 
 body[data-view='menu'] #toggle,
+body[data-view='pull'] #toggle,
 body[data-view='report'] #toggle,
 body[data-view='saved'] #toggle {
   display: none;
 }
 
-#report {
+#report,
+#pull {
   width: 440px;
 }
 
+#tools {
+  display: grid;
+  gap: 8px;
+}
+
+#pull header {
+  padding: 14px 12px 12px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+#pull-error {
+  margin: 0;
+  padding: 0 16px 10px;
+}
+
+body[data-view='pull'] #pull,
 body[data-view='report'] #report {
   display: flex;
   flex-direction: column;
@@ -381,4 +400,106 @@ footer button {
 footer button:focus-visible {
   outline: 2px solid var(--accent-text);
   outline-offset: 2px;
+}
+
+/* A pull request's text: a stranger's Markdown, drawn element by element (pull-view.ts). */
+.pull-text {
+  overflow-wrap: anywhere;
+}
+
+.pull-text p,
+.pull-text blockquote {
+  margin: 0 0 10px;
+}
+
+.pull-text blockquote {
+  padding-left: 10px;
+  border-left: 3px solid var(--border);
+  color: var(--muted);
+}
+
+.pull-h {
+  margin: 12px 0 6px;
+  font-weight: 650;
+}
+
+.pull-h:first-child {
+  margin-top: 0;
+}
+
+.pull-h1 {
+  font-size: 16px;
+}
+
+.pull-h2 {
+  font-size: 15px;
+}
+
+.pull-h3 {
+  font-size: 14px;
+}
+
+.pull-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.pull-task {
+  cursor: pointer;
+}
+
+.pull-task input {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 3px 0 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.pull-task:has(input:checked) > span {
+  color: var(--muted);
+}
+
+.pull-marker {
+  flex: none;
+  min-width: 16px;
+  color: var(--muted);
+  text-align: right;
+}
+
+.pull-text code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--code);
+  font: 12.5px ui-monospace, 'Cascadia Mono', Consolas, monospace;
+}
+
+.pull-text pre {
+  margin: 0 0 10px;
+}
+
+.pull-text hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 12px 0;
+}
+
+.pull-text a {
+  color: var(--accent-text);
+}
+
+.pull-image {
+  display: block;
+  max-width: 100%;
+  max-height: 320px;
+  margin: 6px 0;
+  border-radius: 6px;
+  border: 1px solid var(--line, rgba(127, 127, 127, 0.3));
+}
+
+.pull-empty {
+  color: var(--muted);
 }

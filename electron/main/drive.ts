@@ -1,5 +1,6 @@
 import type { WindowInfo } from '../overlay/agent'
 import type { JournalSnapshot } from '../overlay/journal'
+import type { ReportData } from '../overlay/report'
 import type { Channel } from './link'
 
 /**
@@ -200,25 +201,69 @@ export function parseKey(combo: string): KeyInfo & { modifiers: number } {
 const SETTLE_MS = 400
 
 /** What an agent does with a running application, whatever it runs on. */
+export type Navigation = 'back' | 'forward' | 'reload'
+
 export interface AppDriver {
   close(): void
   windows(): Promise<WindowInfo[]>
   snapshot(windowId?: number): Promise<{ window: number; title: string; text: string }>
   click(ref: string, windowId?: number, clicks?: number): Promise<number>
+  hover(ref: string, windowId?: number): Promise<number>
   type(ref: string, value: string, submit: boolean, windowId?: number): Promise<number>
+  select(ref: string, option: string, windowId?: number): Promise<{ window: number; chosen: string }>
   press(combo: string, windowId?: number): Promise<number>
   scroll(direction: 'up' | 'down', ref: string | undefined, windowId?: number): Promise<number>
+  navigate(action: Navigation, windowId?: number): Promise<number>
+  upload(files: string[], ref: string | undefined, windowId?: number): Promise<number>
   screenshot(windowId?: number): Promise<{ window: number; png: string }>
   journal(): Promise<JournalSnapshot>
   report(description: string, screenshot: boolean, windowId?: number): Promise<string>
+  reportData(windowId?: number): Promise<ReportData>
   waitFor(text: string | undefined, seconds: number, windowId?: number): Promise<boolean>
+}
+
+const OPTION_ROLES = new Set(['option', 'MenuListOption', 'ListBoxOption'])
+
+/**
+ * The options of a list (a `<select>`, a listbox) in the tree, and which is selected. The
+ * option asked for is matched by its whole name first, then by part of it, case ignored.
+ */
+export function pickOption(
+  nodes: AXNode[],
+  backendNodeId: number,
+  wanted: string
+): { options: string[]; current: number; index: number } {
+  const byId = new Map(nodes.map((node) => [node.nodeId, node]))
+  const list = nodes.find((node) => node.backendDOMNodeId === backendNodeId)
+  if (!list) throw new Error('The element is gone: take a new snapshot.')
+  const found: AXNode[] = []
+  const walk = (node: AXNode | undefined): void => {
+    if (!node) return
+    if (OPTION_ROLES.has(text(node.role?.value))) found.push(node)
+    else for (const id of node.childIds ?? []) walk(byId.get(id))
+  }
+  for (const id of list.childIds ?? []) walk(byId.get(id))
+  const options = found.map((node) => short(text(node.name?.value)))
+  if (options.length === 0) {
+    throw new Error('This element lists no options: click it to open it, take a snapshot, and click the option.')
+  }
+  const current = found.findIndex((node) => node.properties?.some((p) => p.name === 'selected' && p.value?.value === true))
+  const lower = wanted.trim().toLowerCase()
+  let index = options.findIndex((o) => o.toLowerCase() === lower)
+  if (index < 0) index = options.findIndex((o) => o.toLowerCase().includes(lower))
+  if (index < 0) throw new Error(`No option "${wanted}". Options: ${options.map((o) => JSON.stringify(o)).join(', ')}.`)
+  return { options, current, index }
 }
 
 export class Driver implements AppDriver {
   /** References of the last snapshot, per window. */
   private readonly refs = new Map<number, Map<string, number>>()
 
-  constructor(private readonly channel: Channel) {}
+  private readonly channel: Channel
+
+  constructor(channel: Channel) {
+    this.channel = channel
+  }
 
   close(): void {
     this.channel.close()
@@ -292,6 +337,33 @@ export class Driver implements AppDriver {
     return window
   }
 
+  /** Moves the pointer over an element: menus and tooltips that open on hover. */
+  async hover(ref: string, windowId?: number): Promise<number> {
+    const window = await this.window(windowId)
+    const { x, y } = await this.centre(window, ref)
+    await this.cdp(window, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y })
+    await sleep(SETTLE_MS)
+    return window
+  }
+
+  /**
+   * Chooses an option of a list from the keyboard, as a person does: focused, then moved
+   * with the arrows — a native list's popup is drawn outside the page and cannot be clicked.
+   */
+  async select(ref: string, option: string, windowId?: number): Promise<{ window: number; chosen: string }> {
+    const window = await this.window(windowId)
+    const backendNodeId = this.node(window, ref)
+    const { nodes } = await this.cdp<{ nodes: AXNode[] }>(window, 'Accessibility.getFullAXTree')
+    const { options, current, index } = pickOption(nodes, backendNodeId, option)
+    await this.cdp(window, 'DOM.focus', { backendNodeId })
+    if (current < 0) await this.key(window, parseKey('Home'))
+    const from = current < 0 ? 0 : current
+    const step = parseKey(index > from ? 'ArrowDown' : 'ArrowUp')
+    for (let i = 0; i < Math.abs(index - from); i++) await this.key(window, step)
+    await sleep(SETTLE_MS)
+    return { window, chosen: options[index] }
+  }
+
   /** Replaces what the field holds, as selecting all and typing over it would. */
   async type(ref: string, value: string, submit: boolean, windowId?: number): Promise<number> {
     const window = await this.click(ref, windowId)
@@ -331,6 +403,42 @@ export class Driver implements AppDriver {
     return window
   }
 
+  /** Back and forward through pages already visited, or reload: never an address of the agent's choosing. */
+  async navigate(action: Navigation, windowId?: number): Promise<number> {
+    const window = await this.window(windowId)
+    if (action === 'reload') await this.cdp(window, 'Page.reload', {})
+    else {
+      const { currentIndex, entries } = await this.cdp<{ currentIndex: number; entries: Array<{ id: number }> }>(window, 'Page.getNavigationHistory')
+      const entry = entries[currentIndex + (action === 'back' ? -1 : 1)]
+      if (!entry) throw new Error(`There is no page to go ${action} to.`)
+      await this.cdp(window, 'Page.navigateToHistoryEntry', { entryId: entry.id })
+    }
+    await sleep(SETTLE_MS * 3)
+    return window
+  }
+
+  /**
+   * Gives files to a file field — the snapshot's, or the page's only one, often hidden behind a
+   * button. A dialog the application opens itself (Electron's) is drawn by the system: out of reach.
+   */
+  async upload(files: string[], ref: string | undefined, windowId?: number): Promise<number> {
+    const window = await this.window(windowId)
+    let target: { backendNodeId: number } | { nodeId: number }
+    if (ref) target = { backendNodeId: this.node(window, ref) }
+    else {
+      const { root } = await this.cdp<{ root: { nodeId: number } }>(window, 'DOM.getDocument', { depth: 0 })
+      const { nodeIds } = await this.cdp<{ nodeIds: number[] }>(window, 'DOM.querySelectorAll', { nodeId: root.nodeId, selector: 'input[type=file]' })
+      if (nodeIds.length === 0) {
+        throw new Error('The page has no file field: if a button opens the system\'s file dialog, files cannot be chosen through it.')
+      }
+      if (nodeIds.length > 1) throw new Error(`The page has ${nodeIds.length} file fields: name one with "ref".`)
+      target = { nodeId: nodeIds[0] }
+    }
+    await this.cdp(window, 'DOM.setFileInputFiles', { files, ...target })
+    await sleep(SETTLE_MS)
+    return window
+  }
+
   async screenshot(windowId?: number): Promise<{ window: number; png: string }> {
     const window = await this.window(windowId)
     const { data } = await this.cdp<{ data: string }>(window, 'Page.captureScreenshot', { format: 'png' })
@@ -344,6 +452,11 @@ export class Driver implements AppDriver {
   async report(description: string, screenshot: boolean, windowId?: number): Promise<string> {
     const window = await this.window(windowId)
     return this.channel.request<string>({ op: 'report', window, description, screenshot })
+  }
+
+  async reportData(windowId?: number): Promise<ReportData> {
+    const window = await this.window(windowId)
+    return this.channel.request<ReportData>({ op: 'data', window })
   }
 
   /** Until the page shows `text`, or `seconds` have passed. */

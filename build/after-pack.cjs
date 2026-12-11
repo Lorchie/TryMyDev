@@ -6,9 +6,12 @@ const { cpSync } = require('node:fs')
 const { join } = require('node:path')
 
 exports.default = async function afterPack(context) {
-  const from = join(context.packager.projectDir, 'node_modules', 'npm')
-  const to = join(context.packager.getResourcesDir(context.appOutDir), 'npm')
-  cpSync(from, to, { recursive: true, dereference: true })
+  // Corepack too: Node 25 and later no longer ship it, and pnpm and yarn come from it.
+  for (const name of ['npm', 'corepack']) {
+    const from = join(context.packager.projectDir, 'node_modules', name)
+    const to = join(context.packager.getResourcesDir(context.appOutDir), name)
+    cpSync(from, to, { recursive: true, dereference: true })
+  }
 
   // Without an Apple Developer ID the app is not signed, and Apple Silicon refuses to launch
   // an unsigned app at all: an ad-hoc signature, made after npm was copied in, lets it start

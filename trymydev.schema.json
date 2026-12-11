@@ -1,0 +1,407 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/Lorchie/TryMyDev/main/trymydev.schema.json",
+  "title": "TryMyDev manifest",
+  "description": "How TryMyDev installs, builds and starts this project. Commands run without a shell: no pipes, no &&, no expansion.",
+  "type": "object",
+  "required": [
+    "name",
+    "start"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Display name of the application."
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$",
+      "description": "Upstream repository, owner/name. Branches may come from any fork of it."
+    },
+    "runtime": {
+      "type": "object",
+      "description": "Runtimes the project needs, downloaded once and shared.",
+      "properties": {
+        "node": {
+          "type": "string",
+          "description": "A version or a range, such as \"22\" or \">=20\"."
+        },
+        "python": {
+          "type": "string",
+          "description": "Such as \"3.13\"."
+        },
+        "java": {
+          "type": "string"
+        },
+        "flutter": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "install": {
+      "$ref": "#/definitions/steps",
+      "description": "Commands that install dependencies, cached between commits while the lockfiles stay the same."
+    },
+    "build": {
+      "$ref": "#/definitions/steps",
+      "description": "Commands that build the project, run at every new commit."
+    },
+    "start": {
+      "description": "How the application starts. A list picks the first variant whose \"when\" matches the machine.",
+      "oneOf": [
+        {
+          "$ref": "#/definitions/start"
+        },
+        {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/definitions/start"
+          }
+        }
+      ]
+    },
+    "fallbacks": {
+      "type": "array",
+      "description": "Other ways, tried in order when the one before fails to build or to start.",
+      "items": {
+        "type": "object",
+        "required": [
+          "start"
+        ],
+        "properties": {
+          "build": {
+            "$ref": "#/definitions/steps"
+          },
+          "start": {
+            "description": "A single start, for every machine: a fallback's start takes no \"when\".",
+            "allOf": [
+              {
+                "$ref": "#/definitions/start"
+              },
+              {
+                "not": {
+                  "required": [
+                    "when"
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "share": {
+      "type": "array",
+      "description": "Folders shared by every branch of the application (models, caches).",
+      "items": {
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "$ref": "#/definitions/inside"
+          },
+          "env": {
+            "type": "string",
+            "description": "A variable pointing at the shared folder."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "isolate": {
+      "type": "array",
+      "description": "Variables redirected to a folder of each branch.",
+      "items": {
+        "type": "object",
+        "required": [
+          "env",
+          "dir"
+        ],
+        "properties": {
+          "env": {
+            "type": "string",
+            "minLength": 1
+          },
+          "dir": {
+            "$ref": "#/definitions/inside"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "seed": {
+      "type": "array",
+      "description": "Files and links placed in the branch's data folder before it starts. Strings may use {data}, {shared}, {short}, {venv}, {documents}, {appData}, {folder:<id>} and {sha256:<file>}.",
+      "items": {
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "$ref": "#/definitions/inside"
+          },
+          "json": {
+            "description": "JSON written there, once unless \"always\"."
+          },
+          "link": {
+            "type": "string",
+            "description": "A folder the path links to, starting with a placeholder."
+          },
+          "always": {
+            "type": "boolean"
+          },
+          "merge": {
+            "type": "boolean",
+            "description": "Set the keys of \"json\" at every start, keep the rest of the file."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "folders": {
+      "type": "array",
+      "description": "Folders the tester can switch between TryMyDev's own and an installed copy's.",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "label",
+          "own",
+          "use"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z][A-Za-z0-9]*$"
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1
+          },
+          "own": {
+            "type": "string",
+            "pattern": "^\\{(shared|short)\\}"
+          },
+          "installed": {
+            "type": "object",
+            "required": [
+              "file",
+              "key",
+              "usual"
+            ],
+            "properties": {
+              "file": {
+                "type": "string"
+              },
+              "key": {
+                "type": "string",
+                "minLength": 1
+              },
+              "usual": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          },
+          "use": {
+            "enum": [
+              "own",
+              "installed"
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "env": {
+      "type": "object",
+      "description": "Variables set for every command and for the application.",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "cacheKeys": {
+      "type": "object",
+      "description": "Files whose hash decides when an environment is rebuilt.",
+      "properties": {
+        "node": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "python": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "inside": {
+      "type": "string",
+      "minLength": 1,
+      "description": "A relative path inside the project."
+    },
+    "when": {
+      "type": "object",
+      "description": "Runs only on machines this matches.",
+      "properties": {
+        "platform": {
+          "oneOf": [
+            {
+              "enum": [
+                "windows",
+                "macos",
+                "linux"
+              ]
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "enum": [
+                  "windows",
+                  "macos",
+                  "linux"
+                ]
+              }
+            }
+          ]
+        },
+        "gpu": {
+          "oneOf": [
+            {
+              "enum": [
+                "nvidia",
+                "amd",
+                "none"
+              ]
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "enum": [
+                  "nvidia",
+                  "amd",
+                  "none"
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "steps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "run"
+        ],
+        "properties": {
+          "run": {
+            "type": "string",
+            "description": "A command line, split on spaces honouring quotes."
+          },
+          "cwd": {
+            "$ref": "#/definitions/inside"
+          },
+          "when": {
+            "$ref": "#/definitions/when"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "start": {
+      "type": "object",
+      "required": [
+        "mode"
+      ],
+      "properties": {
+        "mode": {
+          "enum": [
+            "electron",
+            "web",
+            "command",
+            "android",
+            "expo"
+          ],
+          "description": "electron: the project's Electron app. web: a server whose address opens in a window ({port} is a free port). command: started and left running. android: an APK on a phone or emulator. expo: Expo Go."
+        },
+        "run": {
+          "type": "string",
+          "description": "The command that starts it (web, command, expo)."
+        },
+        "cwd": {
+          "$ref": "#/definitions/inside",
+          "description": "The folder it starts in, when the application is not at the root (electron, web, command)."
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "Where {port} is searched from; without {port}, where the server is awaited."
+        },
+        "url": {
+          "type": "string",
+          "description": "The address opened, when not http://localhost:{port}."
+        },
+        "apk": {
+          "$ref": "#/definitions/inside",
+          "description": "The APK, or a folder searched for the newest one."
+        },
+        "package": {
+          "type": "string",
+          "description": "The Android application id."
+        },
+        "artifact": {
+          "type": "string",
+          "description": "A GitHub Actions artifact holding the APK."
+        },
+        "when": {
+          "$ref": "#/definitions/when",
+          "description": "In a list of starts: used on machines this matches."
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "mode": {
+                "enum": [
+                  "web",
+                  "command",
+                  "expo"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "run"
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

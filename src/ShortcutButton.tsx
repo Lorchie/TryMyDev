@@ -1,20 +1,28 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 
 /** A desktop shortcut that opens this branch directly — for the tester who follows one. */
 export function ShortcutButton({ branchKey }: { branchKey: string }): JSX.Element {
-  const [created, setCreated] = useState(false)
+  const [exists, setExists] = useState(false)
+
+  useEffect(() => {
+    let live = true
+    void window.trymydev.hasShortcut(branchKey).then((found) => live && setExists(found))
+    return () => {
+      live = false
+    }
+  }, [branchKey])
 
   return (
     <button
       className="ghost"
-      title="Create a desktop shortcut that opens this branch directly"
+      title={exists ? 'Remove the desktop shortcut of this branch' : 'Create a desktop shortcut that opens this branch directly'}
       onClick={async () => {
-        await window.trymydev.shortcut(branchKey)
-        setCreated(true)
-        setTimeout(() => setCreated(false), 2000)
+        if (exists) await window.trymydev.removeShortcut(branchKey)
+        else await window.trymydev.shortcut(branchKey)
+        setExists(await window.trymydev.hasShortcut(branchKey))
       }}
     >
-      {created ? '✓ Shortcut on desktop' : 'Desktop shortcut'}
+      {exists ? 'Remove desktop shortcut' : 'Desktop shortcut'}
     </button>
   )
 }

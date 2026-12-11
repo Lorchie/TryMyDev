@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import { after, before, describe, it } from 'node:test'
-import { fileDigest, hashString, linkDir, moveDir, readJson, removePath, removeTree, renameRetrying, writeJson } from './fsx'
+import { DEDUPE_MIN_BYTES, dedupeTree, fileDigest, hashString, hardlinkTree, linkDir, moveDir, readJson, removePath, removeTree, renameRetrying, sweepStore, writeJson } from './fsx'
 import { cleanup, tempDir } from './testing'
 
 const kind = process.platform === 'win32' ? 'junction' : 'dir'
@@ -103,6 +103,22 @@ describe('linkDir', () => {
   })
 })
 
+describe('hardlinkTree', () => {
+  it('copies files as hard links and moves links beside the source to beside the copy', async () => {
+    const base = sandbox()
+    const from = join(base, 'checkout', 'node_modules')
+    put(join(from, 'dep', 'index.js'), 'dep')
+    put(join(base, 'checkout', 'packages', 'ui', 'index.js'), 'ui')
+    symlinkSync(join(base, 'checkout', 'packages', 'ui'), join(from, 'ui'), kind)
+
+    const to = join(base, 'store', 'node_modules')
+    await hardlinkTree(from, to)
+    assert.equal(statSync(join(to, 'dep', 'index.js')).ino, statSync(join(from, 'dep', 'index.js')).ino)
+    assert.equal(lstatSync(to).isSymbolicLink(), false)
+    assert.equal(resolve(readlinkSync(join(to, 'ui'))), join(base, 'store', 'packages', 'ui'))
+  })
+})
+
 describe('moveDir', () => {
   it('moves a directory over whatever was at the destination', async () => {
     const base = sandbox()
@@ -161,5 +177,73 @@ describe('hashes and JSON', () => {
     assert.deepEqual(readJson(join(base, 'broken.json'), []), [])
     writeJson(join(base, 'deep', 'er', 'state.json'), { sha: 'abc' })
     assert.deepEqual(readJson(join(base, 'deep', 'er', 'state.json'), {}), { sha: 'abc' })
+  })
+})
+
+describe('dedupeTree', () => {
+  const ino = (path: string): bigint => statSync(path, { bigint: true }).ino
+  const tree = (base: string, name: string, files: Record<string, string>): string => {
+    const dir = join(base, name, 'node_modules')
+    for (const [path, content] of Object.entries(files)) put(join(dir, path), content)
+    return dir
+  }
+  /** A file large enough to be shared. */
+  const big = (text: string): string => text.padEnd(DEDUPE_MIN_BYTES, '.')
+
+  it('keeps a library file once for every project, and another version apart', async () => {
+    const base = sandbox()
+    const store = join(base, 'files')
+    const a = tree(base, 'a', { 'lodash/index.js': big('lodash 4.17.21'), 'react/index.js': big('react 18') })
+    const b = tree(base, 'b', { 'lodash/index.js': big('lodash 4.17.21'), 'react/index.js': big('react 19') })
+    assert.equal(await dedupeTree(a, store), 0, 'the first tree is the store')
+    assert.equal(await dedupeTree(b, store), big('lodash 4.17.21').length)
+    assert.equal(ino(join(a, 'lodash', 'index.js')), ino(join(b, 'lodash', 'index.js')))
+    assert.notEqual(ino(join(a, 'react', 'index.js')), ino(join(b, 'react', 'index.js')))
+    assert.equal(readFileSync(join(b, 'react', 'index.js'), 'utf-8'), big('react 19'))
+    assert.equal(await dedupeTree(b, store), 0, 'nothing more the second time')
+  })
+
+  it('sets aside a shared file a build changed in place, and shares the original again', async () => {
+    const base = sandbox()
+    const store = join(base, 'files')
+    const a = tree(base, 'a', { 'addon/addon.node': big('built for Electron 33') })
+    await dedupeTree(a, store)
+    // electron-rebuild rewriting the module in place: every link sees it.
+    writeFileSync(join(a, 'addon', 'addon.node'), big('built for Electron 35'))
+    const b = tree(base, 'b', { 'addon/addon.node': big('built for Electron 33') })
+    await dedupeTree(b, store)
+    assert.equal(readFileSync(join(b, 'addon', 'addon.node'), 'utf-8'), big('built for Electron 33'))
+    assert.equal(readFileSync(join(a, 'addon', 'addon.node'), 'utf-8'), big('built for Electron 35'), 'the changed tree keeps its version')
+    assert.notEqual(ino(join(a, 'addon', 'addon.node')), ino(join(b, 'addon', 'addon.node')))
+  })
+
+  it('leaves links alone, and sweeps the files no tree uses any more', async () => {
+    const base = sandbox()
+    const store = join(base, 'files')
+    const a = tree(base, 'a', { 'pkg/index.js': big('shared'), 'only-a/index.js': big('alone') })
+    symlinkSync(join(base, 'elsewhere'), join(a, 'workspace'), kind)
+    const b = tree(base, 'b', { 'pkg/index.js': big('shared') })
+    await dedupeTree(a, store)
+    await dedupeTree(b, store)
+    assert.ok(lstatSync(join(a, 'workspace')).isSymbolicLink())
+
+    assert.equal(await sweepStore(store), 0, 'everything is still used')
+    await removeTree(join(base, 'a'))
+    assert.equal(await sweepStore(store), big('alone').length)
+    assert.equal(readFileSync(join(b, 'pkg', 'index.js'), 'utf-8'), big('shared'))
+    await removeTree(join(base, 'b'))
+    await sweepStore(store)
+    assert.deepEqual(readdirSync(store).flatMap((dir) => readdirSync(join(store, dir))), [])
+  })
+
+  it('leaves small files as they are: a link costs as much as it saves', async () => {
+    const base = sandbox()
+    const store = join(base, 'files')
+    const a = tree(base, 'a', { 'pkg/package.json': '{"name":"pkg"}' })
+    const b = tree(base, 'b', { 'pkg/package.json': '{"name":"pkg"}' })
+    await dedupeTree(a, store)
+    assert.equal(await dedupeTree(b, store), 0)
+    assert.notEqual(ino(join(a, 'pkg', 'package.json')), ino(join(b, 'pkg', 'package.json')))
+    assert.equal(existsSync(store), false)
   })
 })

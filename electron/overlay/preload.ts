@@ -7,6 +7,11 @@ contextBridge.exposeInMainWorld('overlay', {
   resize: (width: number, height: number, open: boolean) => ipcRenderer.send('overlay:resize', { width, height }, open),
   drag: () => ipcRenderer.invoke('overlay:drag'),
   drop: (x: number, y: number) => ipcRenderer.invoke('overlay:drop', { x, y }),
+  pull: {
+    get: () => ipcRenderer.invoke('overlay:pull:get'),
+    check: (task: string, done: boolean) => ipcRenderer.invoke('overlay:pull:check', task, done),
+    open: (url: string) => ipcRenderer.invoke('overlay:pull:open', url)
+  },
   report: {
     start: () => ipcRenderer.invoke('overlay:report:start'),
     preview: (description: string) => ipcRenderer.invoke('overlay:report:preview', description),

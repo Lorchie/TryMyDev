@@ -98,9 +98,10 @@ const PROFILES: Record<string, () => Manifest> = {
     runtime: { python: '3.13' },
     install: [
       // ComfyUI's own instructions: torch from the PyTorch index of the GPU first — on
-      // Windows PyPI only carries CPU builds — then the rest.
+      // Windows PyPI only carries CPU builds — then the rest. That index alone: compared with
+      // PyPI, a CPU torch published there first won (2.15.0 over 2.14.1+cu130).
       {
-        run: `pip install torch torchvision torchaudio --extra-index-url ${cudaIndex()}`,
+        run: `pip install torch torchvision torchaudio --index-url ${cudaIndex()}`,
         when: { gpu: 'nvidia' }
       },
       {
@@ -119,6 +120,133 @@ const PROFILES: Record<string, () => Manifest> = {
     // one branch of it.
     share: [{ path: 'models' }, { path: 'output' }],
     cacheKeys: { python: ['requirements.txt'] },
+    source: 'builtin'
+  }),
+
+  // Formerly text-generation-webui. Its requirements live in requirements/full/, one file per GPU;
+  // one_click.py pins Python and torch, and its CUDA wheels (xformers, exllamav3) are cu128 builds.
+  'oobabooga/textgen': () => ({
+    name: 'text-generation-webui',
+    repo: 'oobabooga/textgen',
+    runtime: { python: '3.13' },
+    install: [
+      {
+        run: 'pip install torch==2.9.0 --index-url https://download.pytorch.org/whl/cu128 --extra-index-url https://pypi.org/simple/',
+        when: { gpu: 'nvidia' }
+      },
+      { run: 'pip install -r requirements/full/requirements.txt', when: { gpu: 'nvidia' } },
+      // Its ROCm torch is a Linux-only wheel for one Python: an AMD card runs it on the CPU here.
+      ...(['amd', 'none'] as const).flatMap((gpu) => [
+        {
+          run: 'pip install torch==2.9.0 --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple/',
+          when: { gpu }
+        },
+        { run: 'pip install -r requirements/full/requirements_cpu_only.txt', when: { gpu } }
+      ])
+    ],
+    start: [
+      { mode: 'web', run: 'python server.py --listen-port {port}', port: 7860, when: { gpu: 'nvidia' } },
+      { mode: 'web', run: 'python server.py --cpu --listen-port {port}', port: 7860 }
+    ],
+    share: [{ path: 'user_data/models' }],
+    cacheKeys: { python: ['requirements/full/requirements.txt', 'requirements/full/requirements_cpu_only.txt'] },
+    source: 'builtin'
+  }),
+
+  // launch.py installs what is left (CLIP, its repositories) at every start, as webui.bat does — with
+  // `python -m pip`, which a venv made by uv lacks: pip is installed into it.
+  'automatic1111/stable-diffusion-webui': () => ({
+    name: 'Stable Diffusion web UI',
+    repo: 'AUTOMATIC1111/stable-diffusion-webui',
+    // Its pinned tokenizers 0.13 has wheels up to Python 3.10 only, and builds with an old Rust elsewhere.
+    runtime: { python: '3.10' },
+    // Stability-AI/stablediffusion is gone from GitHub; the project's own dev branch clones this mirror.
+    env: { STABLE_DIFFUSION_REPO: 'https://github.com/w-e-w/stablediffusion.git' },
+    install: [
+      // launch.py would install torch 2.1, built before current GPUs (Blackwell): the machine's build
+      // instead, resolved with the requirements — apart, their pins replaced it with PyPI's CPU build.
+      {
+        // The PyTorch index first, PyPI only for what it lacks (setuptools==69.5.1): the best version
+        // across both took a CPU torch PyPI published before the CUDA builds.
+        run: `pip install -r requirements_versions.txt pip wheel torch torchvision --extra-index-url ${cudaIndex()} --index-strategy unsafe-first-match`,
+        when: { gpu: 'nvidia' }
+      },
+      { run: 'pip install -r requirements_versions.txt pip wheel', when: { gpu: 'amd' } },
+      { run: 'pip install -r requirements_versions.txt pip wheel', when: { gpu: 'none' } },
+      // Their setup.py imports pkg_resources, which the newest setuptools — the one an isolated build
+      // takes — no longer has: built with the pinned one instead, launch.py then finds them installed.
+      // pip itself, not uv: uv refuses open_clip's archive, which holds a file twice.
+      {
+        run:
+          'python -m pip install https://github.com/openai/CLIP/archive/d50d76daa670286dd6cacf3bcd80b5e4823fc8e1.zip ' +
+          'https://github.com/mlfoundations/open_clip/archive/bb6e834e9c70d9c27d0dc3ecedeebeaeb1ffad6b.zip --no-build-isolation'
+      }
+    ],
+    // No model is downloaded at start (4 GB): the tester picks one.
+    start: [
+      { mode: 'web', run: 'python launch.py --port {port} --no-download-sd-model', port: 7860, when: { gpu: 'nvidia' } },
+      {
+        mode: 'web',
+        run: 'python launch.py --port {port} --no-download-sd-model --skip-torch-cuda-test --use-cpu all --no-half',
+        port: 7860
+      }
+    ],
+    share: [{ path: 'models' }, { path: 'outputs' }],
+    cacheKeys: { python: ['requirements_versions.txt'] },
+    source: 'builtin'
+  }),
+
+  // Since 2026-11, RVC-Boss/GPT-SoVITS is a fork of this one: both resolve to it.
+  'bilibili/gpt-sovits': () => ({
+    name: 'GPT-SoVITS',
+    repo: 'bilibili/GPT-SoVITS',
+    runtime: { python: '3.11' },
+    install: [
+      { run: `pip install torch torchaudio torchcodec --index-url ${cudaIndex()}`, when: { gpu: 'nvidia' } },
+      // What install.ps1 runs, in its order.
+      { run: 'pip install -r extra-req.txt --no-deps' },
+      // gradio 4 calls Starlette's TemplateResponse the way Starlette 1.0 removed: every page
+      // answers 500, and gradio stops with "localhost is not accessible".
+      { run: 'pip install -r requirements.txt starlette<1' }
+    ],
+    start: { mode: 'web', run: 'python webui.py' },
+    cacheKeys: { python: ['requirements.txt', 'extra-req.txt'] },
+    source: 'builtin'
+  }),
+
+  // What detection finds, apart from Pandoc: its Forge config downloads it at every start through
+  // `bash.exe` — on Windows without Git Bash, System32's WSL launcher, which fails. Pandoc only exports.
+  'zettlr/zettlr': () => ({
+    name: 'Zettlr',
+    repo: 'Zettlr/Zettlr',
+    install: [{ run: 'yarn install' }],
+    start: { mode: 'command', run: 'yarn start' },
+    env: { BUNDLE_PANDOC: '0' },
+    cacheKeys: { node: ['yarn.lock'] },
+    source: 'builtin'
+  }),
+
+  // Element Desktop joined the monorepo (`apps/desktop`): detection started it, and it stops without a
+  // packaged web application ("Failed to find webapp path"). The web application is what this repository is,
+  // started without Nx: an input of its `start` runs `find … | LC_ALL=C sort`, which cmd.exe answers in the
+  // OEM code page, and Nx's hasher stops on the bytes ("invalid utf-8 sequence"). The packages it watches are
+  // built once instead.
+  'element-hq/element-web': () => ({
+    name: 'Element',
+    repo: 'element-hq/element-web',
+    runtime: { node: '22' },
+    install: [{ run: 'pnpm install' }],
+    build: ['shared-utils', 'module-api', 'shared-components'].map((name) => ({
+      run: 'pnpm exec vite build',
+      cwd: `packages/${name}`
+    })),
+    start: {
+      mode: 'web',
+      run: 'pnpm exec webpack-dev-server --output-path webapp --output-filename=bundles/_dev_/[name].js --output-chunk-filename=bundles/_dev_/[name].js --mode development --port {port}',
+      port: 8080,
+      cwd: 'apps/web'
+    },
+    cacheKeys: { node: ['pnpm-lock.yaml'] },
     source: 'builtin'
   })
 }

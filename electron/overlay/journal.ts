@@ -1,7 +1,6 @@
 import type { WebContents } from 'electron'
-import { homedir, hostname } from 'os'
 import { actionText, RECORDER_SOURCE, RECORDER_WORLD, type RawAction } from './recorder'
-import { redactText, redactUrl, type RedactContext } from './redact'
+import { machineContext, redactText, redactUrl, type RedactContext } from './redact'
 
 /**
  * The last minutes of a tested application, for a bug report: what the tester did, where
@@ -41,10 +40,13 @@ export class Journal {
   private events: Entry[] = []
   private problems: Entry[] = []
 
-  constructor(
-    readonly context: RedactContext = { home: homedir(), hostname: hostname() },
-    private readonly now: () => number = Date.now
-  ) {}
+  readonly context: RedactContext
+  private readonly now: () => number
+
+  constructor(context: RedactContext = machineContext(), now: () => number = Date.now) {
+    this.context = context
+    this.now = now
+  }
 
   add(kind: EntryKind, text: string, detail?: string, t = this.now()): void {
     // Masked before it is cut: a token cut in half would no longer be recognised.
@@ -83,8 +85,36 @@ export class Journal {
   }
 }
 
-const firstLine = (text: string): string => {
-  const line = text.split(/\r?\n/, 1)[0] ?? ''
+/** Requests whose failure a person notices: the page itself and what its code asks for. */
+const CALLS = new Set(['Document', 'XHR', 'Fetch', 'EventSource', 'WebSocket'])
+const OWN_SCHEMES = /^(data|blob|devtools|chrome|chrome-extension|about):/i
+
+/**
+ * A request that went wrong, as the journal says it: a server error or a failed call is an
+ * error, the same for an image or a stylesheet a warning. A 4xx answer to a call is a
+ * warning too — an application often asks and expects "not found" — but not for the page itself.
+ */
+export function networkProblem(
+  request: { method: string; url: string; type?: string },
+  outcome: { status: number; statusText?: string } | { failed: string; canceled?: boolean },
+  context: RedactContext
+): { kind: EntryKind; text: string } | undefined {
+  if (OWN_SCHEMES.test(request.url)) return undefined
+  const call = CALLS.has(request.type ?? '')
+  const what = `${request.method} ${redactUrl(request.url, context)}`
+  if ('failed' in outcome) {
+    // A page that does not load is said by did-fail-load already.
+    if (outcome.canceled || /ERR_ABORTED/.test(outcome.failed) || request.type === 'Document') return undefined
+    return { kind: call ? 'error' : 'warning', text: `Network: ${what} failed: ${outcome.failed}` }
+  }
+  if (outcome.status < 400) return undefined
+  const kind: EntryKind = call && (outcome.status >= 500 || request.type === 'Document') ? 'error' : 'warning'
+  return { kind, text: `Network: ${what} → ${outcome.status}${outcome.statusText ? ` ${outcome.statusText}` : ''}` }
+}
+
+/** Masked before it is cut, as `Journal.add` does: a token across the cut would leak its first half. */
+const firstLine = (text: string, context: RedactContext): string => {
+  const line = redactText((text.split(/\r?\n/, 1)[0] ?? '').slice(0, 2000), context)
   return line.length > 200 ? `${line.slice(0, 200)}…` : line
 }
 
@@ -109,7 +139,11 @@ export interface Recording {
   take: () => Promise<void>
 }
 
-export function watchContents(contents: WebContents, journal: Journal): Recording {
+/** Electron's own warnings about the window hosting a page: TryMyDev's when a web application runs in it. */
+const HOST_WARNING = /^\s*(%c)?Electron (Security|Deprecation) Warning/
+
+/** `hosted`: the page runs in TryMyDev's window (a web application), whose Electron warnings are not the page's. */
+export function watchContents(contents: WebContents, journal: Journal, hosted = false): Recording {
   // Electron changed these events' arguments over its versions; the application brings its own.
   const on = (event: string, listener: (...args: any[]) => void): void => {
     ;(contents as unknown as NodeJS.EventEmitter).on(event, listener)
@@ -121,10 +155,12 @@ export function watchContents(contents: WebContents, journal: Journal): Recordin
     const kind = consoleKind(event?.level ?? level)
     if (!kind) return
     // `%c` styles a console line in DevTools; in a report it is noise.
-    const text = String(event?.message ?? message ?? '').replace(/%c/g, '')
+    const raw = String(event?.message ?? message ?? '')
+    if (hosted && HOST_WARNING.test(raw)) return
+    const text = raw.replace(/%c/g, '')
     const where = event?.sourceId ?? source
     const at = where ? `\n    at ${where}:${event?.lineNumber ?? line}` : ''
-    journal.add(kind, `Console ${kind}: ${firstLine(text)}`, `${text}${at}`)
+    journal.add(kind, `Console ${kind}: ${firstLine(text, journal.context)}`, `${text}${at}`)
   })
   on('did-navigate', (_event: unknown, url: string) => journal.navigation(url))
   on('did-navigate-in-page', (_event: unknown, url: string, isMainFrame: boolean) => {
@@ -135,7 +171,7 @@ export function watchContents(contents: WebContents, journal: Journal): Recordin
     if (isMainFrame && code !== -3) journal.add('error', `The page failed to load ${redactUrl(url, journal.context)}: ${description} (${code})`)
   })
   on('preload-error', (_event: unknown, path: string, error: Error) => {
-    journal.add('error', `Preload script failed: ${path}: ${firstLine(error?.message ?? '')}`, error?.stack)
+    journal.add('error', `Preload script failed: ${path}: ${firstLine(error?.message ?? '', journal.context)}`, error?.stack)
   })
   on('render-process-gone', (_event: unknown, details: { reason: string; exitCode: number }) => {
     if (details.reason !== 'clean-exit') journal.add('crash', `The page's process is gone: ${details.reason} (exit code ${details.exitCode})`)

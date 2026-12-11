@@ -54,6 +54,11 @@ describe('parseInput', () => {
   it('rejects other hosts and look-alikes', () => {
     assert.throws(() => parseInput('https://gitlab.com/owner/repo'), /Unrecognised address/)
     assert.throws(() => parseInput('https://githubXcom/owner/repo'), /Unrecognised address/)
+    // A folder above is no owner nor repository: refused before asking GitHub anything.
+    for (const input of ['../..@main', 'lightningpixel/..@main', 'github.com/../modly', 'https://github.com/owner/..']) {
+      assert.throws(() => parseInput(input), /Unrecognised address/, input)
+    }
+    assert.equal((parseInput('owner/.github') as { repo: string }).repo, '.github')
   })
 })
 

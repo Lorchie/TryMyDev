@@ -2,10 +2,11 @@ import { execFile, spawn, type ChildProcess } from 'child_process'
 import crossSpawn from 'cross-spawn'
 import { existsSync } from 'fs'
 import { readlink } from 'fs/promises'
-import { basename, delimiter, extname, join, sep } from 'path'
+import { basename, delimiter, dirname, extname, isAbsolute, join, sep } from 'path'
 import { promisify } from 'util'
-import { androidAvdDir, androidUserDir, cacheDir, pythonsDir } from './paths'
-import { npmCliPath } from './runtimes/shim'
+import { androidAvdDir, androidUserDir, cacheDir, pythonsDir, shimDir } from './paths'
+import { NODE_HOOK_FILE } from './runtimes/no-browser'
+import { COREPACK_TOOLS, corepackDir, npmCliPath, npxCliPath } from './runtimes/shim'
 import type { BranchLog } from './logger'
 import type { NodeRuntime } from './runtimes/node'
 import type { PythonRuntime } from './runtimes/python'
@@ -26,6 +27,8 @@ export interface Toolchain {
   /** Interpreter of the branch's virtual environment, when it has one. */
   venvPython?: string
   uvBin?: string
+  /** The interpreter node-gyp builds with, when the tester's own would not do (node-sass). */
+  gypPython?: string
   java?: JavaRuntime
   /** ANDROID_HOME, with its licence accepted. */
   androidSdk?: string
@@ -69,8 +72,59 @@ export function splitCommand(line: string): string[] {
   return parts
 }
 
+/**
+ * The environment's Scripts folder comes first: a package.json script running `python` must find the packages the
+ * install put in the venv, not the bare interpreter beside it.
+ */
 export function buildPath(toolchain: Toolchain): string {
-  return [...toolchain.pathDirs, process.env.PATH ?? ''].filter(Boolean).join(delimiter)
+  const venv = toolchain.venvPython ? [dirname(toolchain.venvPython)] : []
+  return [...new Set([...venv, ...toolchain.pathDirs, ...inheritedPath(process.env.PATH ?? ''), ...visualStudioInstaller()])].join(delimiter)
+}
+
+const inherited = new Map<string, string[]>()
+
+/**
+ * The tester's PATH without its repeats and the folders that are gone. cmd.exe finds no command
+ * at all once PATH passes 8191 characters — "'wait-on' is not recognized" — and every nested
+ * `npm run` adds a `node_modules/.bin` per parent folder, about 1,000 characters each time four
+ * folders down a checkout (insomnia: npm start → npx concurrently → npm run → npx wait-on). On the
+ * machine it was measured on, a third of the 2,400 inherited characters were repeats or missing.
+ */
+export function inheritedPath(path: string): string[] {
+  const known = inherited.get(path)
+  if (known) return known
+  const seen = new Set<string>()
+  const kept = path.split(delimiter).filter((entry) => {
+    const dir = entry.trim().replace(/^"(.*)"$/, '$1')
+    if (!dir) return false
+    const id = process.platform === 'win32' ? dir.replace(/[\\/]+$/, '').toLowerCase() : dir
+    if (seen.has(id)) return false
+    seen.add(id)
+    // A relative entry means the command's own folder: kept as it is.
+    return !isAbsolute(dir) || existsSync(dir)
+  })
+  // System32 first, as a fresh Windows has it: Git's `usr\bin` placed before it (Git for Windows'
+  // "optional Unix tools", a Git Bash) gives GNU tar, which reads `C:\…` as a remote host — Recordly's
+  // postinstall failed with "tar: Cannot connect to C: resolve failed".
+  if (process.platform === 'win32') {
+    const system = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32').toLowerCase()
+    const at = kept.findIndex((entry) => entry.trim().replace(/^"(.*)"$/, '$1').replace(/[\\/]+$/, '').toLowerCase() === system)
+    if (at > 0) kept.unshift(...kept.splice(at, 1))
+  }
+  inherited.set(path, kept)
+  return kept
+}
+
+/**
+ * vswhere's folder, as a Visual Studio prompt has it. Without it, vcvarsall.bat prints "'vswhere.exe'
+ * is not recognized" in the OEM code page into the UTF-16 output setuptools reads (`cmd /u`): every
+ * byte after it is shifted, setuptools finds no variable and says "Unable to find a compatible Visual
+ * Studio installation" — with two installed (GPT-SoVITS, run from a process without a console).
+ */
+function visualStudioInstaller(): string[] {
+  if (process.platform !== 'win32') return []
+  const dir = join(process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)', 'Microsoft Visual Studio', 'Installer')
+  return existsSync(join(dir, 'vswhere.exe')) ? [dir] : []
 }
 
 /** Variables named like credentials. */
@@ -78,6 +132,8 @@ const CREDENTIAL =
   /(^|_)(TOKEN|AUTHTOKEN|SECRET|PASSWORD|PASSWD|PASS|PAT|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?|DSN|COOKIE)(_|$)/i
 /** A value carrying a user and a password, such as `postgres://user:secret@host/db`. */
 const URL_WITH_PASSWORD = /\/\/[^/\s:@]+:[^/\s@]+@/
+/** Agents that sign or log in for the tester: a branch's install script would use them as them. */
+const AGENTS = new Set(['SSH_AUTH_SOCK', 'SSH_AGENT_PID', 'GPG_AGENT_INFO'])
 /** Proxies keep theirs: without it, nothing downloads behind a proxy that asks for one. */
 const PROXY = /(^|_)PROXY$/i
 
@@ -133,6 +189,9 @@ const MACHINE_SETTINGS = new Set(
     'ELECTRON_OVERRIDE_DIST_PATH',
     // TryMyDev's dev server: an electron-vite application would load our page instead of its own.
     'ELECTRON_RENDERER_URL',
+    // cmd.exe stops running a .bat from the current folder: node-pty's build calls
+    // `cd shared && GetCommitHash.bat` and fails. The approved code runs anyway; nothing gained.
+    'NoDefaultCurrentDirectoryInExePath',
     // Rebuilt below; Windows spells it both ways.
     'PATH'
   ].map((name) => name.toUpperCase())
@@ -154,7 +213,7 @@ function inheritedEnv(): NodeJS.ProcessEnv {
     Object.entries(process.env).filter(([name, value]) => {
       const upper = name.toUpperCase()
       if (passed.has(upper)) return true
-      if (MACHINE_SETTINGS.has(upper) || CREDENTIAL.test(name)) return false
+      if (MACHINE_SETTINGS.has(upper) || AGENTS.has(upper) || CREDENTIAL.test(name)) return false
       return PROXY.test(name) || !URL_WITH_PASSWORD.test(value ?? '')
     })
   )
@@ -201,9 +260,46 @@ function mobileEnv(toolchain: Toolchain): Record<string, string> {
   return env
 }
 
+/**
+ * pnpm and yarn, through Corepack: their downloads in the store like npm's, never a prompt
+ * nobody can answer, and the checkout left as it is — Corepack would pin its version in package.json.
+ */
+function packageManagerEnv(): NodeJS.ProcessEnv {
+  return {
+    COREPACK_HOME: cacheDir('corepack'),
+    COREPACK_ENABLE_DOWNLOAD_PROMPT: '0',
+    COREPACK_ENABLE_AUTO_PIN: '0',
+    // A pnpm project whose script calls yarn, or the reverse, is run rather than refused.
+    COREPACK_ENABLE_STRICT: '0',
+    // pnpm 9 reads npm_config_*, pnpm 10 pnpm_config_*.
+    npm_config_store_dir: cacheDir('pnpm'),
+    pnpm_config_store_dir: cacheDir('pnpm'),
+    // Scripts written for a POSIX shell — `turbo --filter='./apps/x'`, `VAR="" next dev` — run as their
+    // developers meant on Windows too, as yarn 2+ always does, instead of through cmd.exe (tldraw, karakeep).
+    ...(process.platform === 'win32' ? { npm_config_shell_emulator: 'true', pnpm_config_shell_emulator: 'true' } : {}),
+    YARN_CACHE_FOLDER: cacheDir('yarn'),
+    YARN_GLOBAL_FOLDER: cacheDir('yarn'),
+    YARN_ENABLE_TELEMETRY: '0',
+    // Turborepo 2 hands a task only the variables turbo.json lists ("strict", its default): everything set
+    // here — the shell emulator, the stores, msvs_version — was gone in every package of a turbo monorepo
+    // (karakeep's `'""' is not recognized`, measured with turbo 2.10). Loose passes the environment as given.
+    TURBO_ENV_MODE: 'loose',
+    TURBO_TELEMETRY_DISABLED: '1',
+    // Nx starts a daemon that outlives the application: stopping a branch left its node.exe holding memory and
+    // the checkout's files (seen after jsoncrack/shadcn, 2026-12-02).
+    NX_DAEMON: 'false',
+    NX_NO_CLOUD: 'true',
+    // Nx 24 shares one task cache per workspace in ~/.nx, keyed on nx.json's `nxCloudId` — which a fork
+    // copies: its build outputs would be replayed into the official branch. Relative, it resolves against
+    // the workspace root: each checkout keeps its own, removed with it.
+    NX_CACHE_DIRECTORY: '.nx/cache'
+  }
+}
+
 export function buildEnv(ctx: RunContext): NodeJS.ProcessEnv {
   const { node } = ctx.toolchain
-  return {
+  const python = ctx.toolchain.venvPython ?? ctx.toolchain.python?.bin
+  const env: NodeJS.ProcessEnv = {
     ...inheritedEnv(),
     ...proxyEnv(ctx.toolchain.proxy),
     ...mobileEnv(ctx.toolchain),
@@ -213,6 +309,7 @@ export function buildEnv(ctx: RunContext): NodeJS.ProcessEnv {
     PIP_CACHE_DIR: cacheDir('pip'),
     npm_config_cache: cacheDir('npm'),
     electron_config_cache: cacheDir('electron'),
+    ...packageManagerEnv(),
     UV_PYTHON_INSTALL_DIR: pythonsDir(),
     UV_PYTHON_PREFERENCE: 'only-managed',
     // Windows in a non-UTF-8 locale: without it, a script printing an emoji into a log crashes.
@@ -224,16 +321,38 @@ export function buildEnv(ctx: RunContext): NodeJS.ProcessEnv {
     PYTHONNOUSERSITE: '1',
     // Certificates of the system on top of Node's own: a company's inspecting proxy is trusted.
     NODE_USE_SYSTEM_CA: '1',
+    // The application shows in TryMyDev's window: a dev server opening the tester's browser too (Vite,
+    // Create React App) put a second copy on whatever screen they were working on.
+    BROWSER: 'none',
+    // `mkcert -install` asked the tester to trust a root authority a branch's code made (gittok): no trust store,
+    // and an authority of TryMyDev's own, never the tester's mkcert key.
+    TRUST_STORES: 'none',
+    CAROOT: cacheDir('mkcert'),
     ...ctx.toolchain.env,
     ...ctx.extraEnv,
     // Read by the Windows shims: a batch file holding a path with accents breaks, a variable does not.
-    ...(node ? { TRYMYDEV_NODE: node.bin, TRYMYDEV_NPM_CLI: npmCliPath() } : {}),
+    ...(node ? { TRYMYDEV_NODE: node.bin, TRYMYDEV_NPM_CLI: npmCliPath(node.bin), TRYMYDEV_NPX_CLI: npxCliPath(node.bin) } : {}),
+    ...(node && corepackDir(node.bin) ? { TRYMYDEV_COREPACK: corepackDir(node.bin) } : {}),
+    ...(python ? { TRYMYDEV_PYTHON: python } : {}),
+    ...(ctx.toolchain.gypPython ? { npm_config_python: ctx.toolchain.gypPython } : {}),
     PATH: buildPath(ctx.toolchain),
     NO_UPDATE_NOTIFIER: '1',
     npm_config_update_notifier: 'false',
     npm_config_fund: 'false',
     npm_config_audit: 'false'
   }
+  const hook = node ? join(shimDir(node.id), NODE_HOOK_FILE) : undefined
+  if (hook && existsSync(hook)) env.NODE_OPTIONS = withRequire(env.NODE_OPTIONS, hook)
+  return env
+}
+
+/**
+ * `open` and `opn` ignore `BROWSER`: the hook beside the shims stops them (runtimes/no-browser.ts), added to
+ * whatever NODE_OPTIONS the project already asks for.
+ */
+export function withRequire(options: string | undefined, file: string): string {
+  // Inside quotes NODE_OPTIONS reads a backslash as an escape: `C:\Users` became `C:Users`.
+  return [options?.trim(), `--require "${file.replace(/\\/g, '/')}"`].filter(Boolean).join(' ')
 }
 
 /**
@@ -259,8 +378,15 @@ function resolveCommand(
   }
 
   if (name === 'node' && node) return { file: node.bin, args }
-  if (name === 'npm' && node) return { file: node.bin, args: [npmCliPath(), ...args] }
-  if (name === 'npx' && node) return { file: node.bin, args: [npmCliPath(), 'exec', '--', ...args] }
+  if (name === 'npm' && node) return { file: node.bin, args: [npmCliPath(node.bin), ...args] }
+  if (name === 'npx' && node) return { file: node.bin, args: [npxCliPath(node.bin), ...args] }
+  if (((COREPACK_TOOLS as readonly string[]).includes(name) || name === 'corepack') && node) {
+    const corepack = corepackDir(node.bin)
+    if (!corepack) {
+      throw new Error(`Corepack, which provides ${name}, is missing from Node.js ${node.id.split('-')[1]} and from TryMyDev.`)
+    }
+    return { file: node.bin, args: [join(corepack, `${name}.js`), ...args] }
+  }
   if (name === 'uv' && uvBin) return { file: uvBin, args }
 
   if (name === 'python' || name === 'python3') {
@@ -269,12 +395,22 @@ function resolveCommand(
   }
   if (name === 'pip' || name === 'pip3') {
     // uv resolves and installs far faster, and shares wheels between environments.
-    if (uvBin && venvPython) return { file: uvBin, args: ['pip', ...args, '--python', venvPython] }
+    if (uvBin && venvPython) return { file: uvBin, args: uvPipArgs(args, venvPython) }
     const bin = venvPython ?? python?.bin
     if (bin) return { file: bin, args: ['-m', 'pip', ...args] }
   }
 
   return { file: resolveOnPath(command, toolchain), args }
+}
+
+/**
+ * `pip` run through uv, with pip's meaning: pip takes the best version across every index, uv stops at
+ * the first index that has the package — `setuptools==69.5.1` was looked up on the PyTorch index alone.
+ */
+export function uvPipArgs(args: string[], venvPython: string): string[] {
+  const extra = args.some((a) => a === '--extra-index-url' || a.startsWith('--extra-index-url='))
+  const chosen = args.some((a) => a === '--index-strategy' || a.startsWith('--index-strategy='))
+  return ['pip', ...args, ...(extra && !chosen ? ['--index-strategy', 'unsafe-best-match'] : []), '--python', venvPython]
 }
 
 function resolveOnPath(command: string, toolchain: Toolchain): string {
@@ -328,6 +464,19 @@ export function spawnTool(file: string, args: string[], ctx: RunContext, logged 
   return start(file, args, ctx, undefined, logged)
 }
 
+/**
+ * Every process TryMyDev waits on — install and build steps, servers, tools — but not the applications
+ * handed a log file to outlive it. On POSIX they have a process group of their own and would go on
+ * writing into the checkout and the stores once TryMyDev has quit; Windows ends them with its job
+ * object. Module-level because it is the process's own: quitting ends them all, whichever job started them.
+ */
+const steps = new Set<ChildProcess>()
+
+/** At quit: what TryMyDev was waiting on goes with it, as it does on Windows. */
+export function killSteps(): void {
+  for (const child of steps) killTree(child)
+}
+
 function start(file: string, args: string[], ctx: RunContext, output?: number, logged = true): ChildProcess {
   // cross-spawn runs .cmd and .bat files through cmd.exe with every argument escaped;
   // handing them to cmd.exe as they are would let an argument such as "a&whoami" run whoami.
@@ -340,6 +489,11 @@ function start(file: string, args: string[], ctx: RunContext, output?: number, l
     detached: process.platform !== 'win32' || output !== undefined,
     stdio: output === undefined ? [ctx.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] : ['ignore', output, output]
   })
+  // A program that could not start has no PID, and never closes.
+  if (output === undefined && child.pid !== undefined) {
+    steps.add(child)
+    child.once('close', () => steps.delete(child))
+  }
   if (ctx.input !== undefined && child.stdin) {
     child.stdin.on('error', () => undefined)
     child.stdin.end(ctx.input)
@@ -350,12 +504,30 @@ function start(file: string, args: string[], ctx: RunContext, output?: number, l
     child.stderr?.on('data', (d: Buffer) => ctx.log.write(d.toString()))
   }
   const { signal } = ctx
-  if (signal) {
+  // An abort event fires once: a job cancelled before this command began would never stop it.
+  if (signal?.aborted) killTree(child)
+  else if (signal) {
     const abort = (): void => killTree(child)
     signal.addEventListener('abort', abort, { once: true })
     child.once('close', () => signal.removeEventListener('abort', abort))
   }
   return child
+}
+
+/**
+ * Waits for a call that takes no signal, and stops waiting the moment the job is cancelled: what the
+ * call was doing — a request to GitHub — finishes unheard.
+ */
+export function abortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    if (signal.aborted) {
+      work.catch(() => undefined)
+      return reject(signal.reason)
+    }
+    const abort = (): void => reject(signal.reason)
+    signal.addEventListener('abort', abort, { once: true })
+    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
+  })
 }
 
 /**

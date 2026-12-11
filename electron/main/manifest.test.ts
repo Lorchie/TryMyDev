@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { after, describe, it } from 'node:test'
-import { approvalOf, commandsOf, manifestHash, resolveManifest, startFor, stepsFor, validate, wants } from './manifest'
+import { approvalOf, commandsOf, committable, manifestHash, resolveManifest, startFor, startLines, stepsFor, validate, wants, wayOf } from './manifest'
 import { cleanup, tempDir } from './testing'
-import type { App, Manifest } from './types'
+import { builtinProfiles } from './profiles/builtin'
+import { PRODUCT, type App, type Manifest } from './types'
 
 const minimal = { name: 'App', start: { mode: 'web', run: 'npm run dev' } }
 const parse = (value: unknown): Manifest => validate(JSON.stringify(value), 'test')
@@ -295,7 +296,8 @@ describe('manifestHash', () => {
       { env: { A: '1' } },
       { runtime: { node: '20' } },
       { seed: [{ path: 'settings.json', json: { home: '{data}' } }] },
-      { folders: [{ id: 'ext', label: 'Extensions', own: '{shared}/ext', use: 'own' }] }
+      { folders: [{ id: 'ext', label: 'Extensions', own: '{shared}/ext', use: 'own' }] },
+      { fallbacks: [{ start: { mode: 'web', run: 'npm start' } }] }
     ]) {
       assert.notEqual(manifestHash(parse({ ...minimal, ...change })), base, JSON.stringify(change))
     }
@@ -304,6 +306,19 @@ describe('manifestHash', () => {
 
 describe('approvalOf', () => {
   const app: App = { id: 'o-r', name: 'R', addedAt: '' }
+
+  it("says an AI client wrote a proposed manifest, under the same hash as the tester's", () => {
+    const src = { kind: 'github' as const, owner: 'o', repo: 'r', ref: 'main' }
+    const dir = tempDir()
+    after(() => cleanup(dir))
+    const proposed = resolveManifest(dir, { ...app, manifest: parse(minimal), manifestBy: 'agent' }, src)
+    const edited = resolveManifest(dir, { ...app, manifest: parse(minimal) }, src)
+    assert.equal(proposed.source, 'proposed')
+    assert.equal(edited.source, 'provided')
+    assert.match(approvalOf(app, proposed, src).warnings.join('\n'), /An AI client wrote these commands/)
+    assert.deepEqual(approvalOf(app, edited, src).warnings, [])
+    assert.equal(manifestHash(proposed), manifestHash(edited))
+  })
 
   it('shows every command with its directory, every setting and every download', () => {
     const m = parse({
@@ -439,5 +454,130 @@ describe('mobile manifests', () => {
     assert.ok(expo.downloads.some((d) => /Expo Go on the phone/.test(d)))
     assert.ok(expo.warnings.some((w) => /every device on this network/.test(w)))
     assert.ok(!approval.warnings.some((w) => /every device on this network/.test(w)))
+  })
+})
+
+describe('start cwd', () => {
+  it('starts an application in a folder of the checkout, said in the approval', () => {
+    const m = parse({ name: 'R', install: [{ run: 'yarn install', cwd: 'desktop-app' }], start: { mode: 'electron', cwd: 'desktop-app' } })
+    assert.deepEqual(commandsOf(m), ['yarn install    (in desktop-app)', 'launch the Electron application    (in desktop-app)'])
+    assert.equal(startLines(parse({ name: 'W', start: { mode: 'web', run: 'yarn dev', cwd: 'web' } }))[0], 'yarn dev    (in web)')
+  })
+
+  it('refuses a folder outside the checkout, and on starts that have none', () => {
+    assert.throws(() => parse({ name: 'R', start: { mode: 'electron', cwd: '../x' } }), /cwd/)
+    assert.throws(() => parse({ name: 'R', start: { mode: 'web', run: 'x', cwd: 'C:/x' } }), /cwd/)
+    assert.throws(() => parse({ name: 'R', start: { mode: 'android', cwd: 'app' } }), /electron, web and command/)
+  })
+})
+
+describe('fallbacks', () => {
+  const app: App = { id: 'a', name: 'A', repo: 'o/r', addedAt: '' }
+  const src = { kind: 'github' as const, owner: 'o', repo: 'r', ref: 'main' }
+  const m = parse({
+    name: 'A',
+    install: [{ run: 'npm ci' }],
+    build: [{ run: 'npm run build' }],
+    start: { mode: 'electron' },
+    fallbacks: [
+      { build: [{ run: 'npm run build' }], start: { mode: 'command', run: 'npm start' } },
+      { start: { mode: 'electron' } },
+      { build: [{ run: 'node scripts/prepare.js' }], start: { mode: 'web', run: 'python app.py' } }
+    ]
+  })
+
+  it('checks each fallback as a start and its build as steps', () => {
+    invalid({ ...minimal, fallbacks: {} }, /"fallbacks" must be a list/)
+    invalid({ ...minimal, fallbacks: [{ start: { mode: 'web' } }] }, /"fallbacks\[0\]\.start\.run" is required/)
+    invalid({ ...minimal, fallbacks: [{ build: [{}], start: { mode: 'electron' } }] }, /every "fallbacks\[0\]\.build" entry needs a "run"/)
+    invalid({ ...minimal, fallbacks: [{ build: [{ run: 'x', cwd: '..' }], start: { mode: 'electron' } }] }, /inside the project/)
+    invalid({ ...minimal, fallbacks: [{ start: { mode: 'electron', when: { platform: 'win32' } } }] }, /takes no "when"/)
+  })
+
+  it('shows every way before approval, a build shared with the first only once, and where the fallbacks begin', () => {
+    assert.deepEqual(commandsOf(m), [
+      'npm ci',
+      'npm run build',
+      'launch the Electron application',
+      'npm start',
+      'launch the Electron application    (without the build)',
+      'node scripts/prepare.js',
+      'python app.py'
+    ])
+    assert.equal(approvalOf(app, m, src).fallbackFrom, 3)
+    assert.equal(approvalOf(app, parse(minimal), src).fallbackFrom, undefined)
+    assert.deepEqual(startLines(m), ['launch the Electron application', 'npm start', 'launch the Electron application    (without the build)', 'python app.py'])
+  })
+
+  it('wants the runtimes of every way', () => {
+    assert.ok(wants(m, 'python'))
+    assert.ok(!wants(parse({ ...minimal }), 'python'))
+  })
+
+  it('runs one way as a manifest of its own, without the others', () => {
+    assert.deepEqual(wayOf(m, 0).build, [{ run: 'npm run build' }])
+    assert.equal(wayOf(m, 0).fallbacks, undefined)
+    assert.deepEqual(wayOf(m, 2), { name: 'A', install: [{ run: 'npm ci' }], build: undefined, start: { mode: 'electron' } })
+    assert.deepEqual(wayOf(m, 9).start, { mode: 'electron' }, 'a way gone since falls back to the first')
+  })
+})
+
+// The schema editors read must not drift from what `validate` accepts.
+const schema = JSON.parse(readFileSync(join(import.meta.dirname, '..', '..', 'trymydev.schema.json'), 'utf-8'))
+
+type Schema = { $ref?: string; oneOf?: Schema[]; allOf?: Schema[]; properties?: Record<string, Schema>; items?: Schema; additionalProperties?: boolean | Schema }
+
+/** Keys of `value` the schema does not know, as paths — enough to catch a field added to the code only. */
+function unknownKeys(value: unknown, node: Schema, path = ''): string[] {
+  if (node.$ref) return unknownKeys(value, schema.definitions[node.$ref.split('/').pop()!], path)
+  if (node.allOf) return unknownKeys(value, node.allOf[0], path)
+  if (node.oneOf) {
+    const fits = node.oneOf.find((s) => Array.isArray(value) === (resolve(s) as { type?: string }).type?.includes('array'))
+    return fits ? unknownKeys(value, fits, path) : []
+  }
+  if (Array.isArray(value)) return node.items ? value.flatMap((v, i) => unknownKeys(v, node.items!, `${path}[${i}]`)) : []
+  if (!value || typeof value !== 'object') return []
+  return Object.entries(value).flatMap(([key, v]) => {
+    const child = node.properties?.[key]
+    if (child) return unknownKeys(v, child, `${path}.${key}`)
+    return node.additionalProperties === false ? [`${path}.${key}`] : []
+  })
+}
+const resolve = (s: Schema): Schema => (s.$ref ? schema.definitions[s.$ref.split('/').pop()!] : s)
+
+describe('trymydev.schema.json', () => {
+  it('knows every field of the built-in profiles and of a full manifest', () => {
+    const full = {
+      name: 'A', repo: 'o/r', runtime: { node: '22', python: '3.13' },
+      install: [{ run: 'npm ci', cwd: 'app', when: { platform: 'windows', gpu: ['nvidia'] } }],
+      build: [{ run: 'npm run build' }],
+      start: [{ mode: 'web', run: 'x {port}', port: 3000, url: 'http://localhost:{port}', cwd: 'app', when: { gpu: 'none' } }, { mode: 'electron' }],
+      fallbacks: [{ build: [], start: { mode: 'command', run: 'y', cwd: 'app' } }],
+      share: [{ path: 'models', env: 'M' }], isolate: [{ env: 'TMP', dir: 'tmp' }], env: { A: 'b' },
+      cacheKeys: { node: ['a'], python: ['b'] }
+    }
+    for (const [name, m] of [['full', parse(full)], ...Object.entries(builtinProfiles())] as [string, Manifest][]) {
+      const { source: _, ...written } = m // set by the loader, never written by hand
+      assert.deepEqual(unknownKeys(written, schema), [], name)
+    }
+    assert.deepEqual(unknownKeys({ ...full, bogus: 1 }, schema), ['.bogus'], 'the walk itself finds unknown keys')
+  })
+
+  it('lists exactly the start modes and conditions the code accepts', () => {
+    const modes: string[] = schema.definitions.start.properties.mode.enum
+    for (const mode of modes) parse({ name: 'A', start: { mode, run: 'x' } })
+    invalid({ name: 'A', start: { mode: 'desktop', run: 'x' } }, /mode/)
+    assert.deepEqual(modes.sort(), ['android', 'command', 'electron', 'expo', 'web'])
+    const when = schema.definitions.when.properties
+    for (const platform of when.platform.oneOf[0].enum) parse({ ...minimal, install: [{ run: 'x', when: { platform } }] })
+    for (const gpu of when.gpu.oneOf[0].enum) parse({ ...minimal, install: [{ run: 'x', when: { gpu } }] })
+    assert.equal(schema.$id, PRODUCT.manifestSchema)
+  })
+
+  it('is what a saved manifest points at, first, and still validates', () => {
+    const text = committable(JSON.stringify({ $schema: 'old', ...minimal }))
+    assert.ok(text.startsWith(`{\n  "$schema": "${PRODUCT.manifestSchema}",\n  "name": "App"`))
+    assert.ok(text.endsWith('}\n'))
+    assert.deepEqual(unknownKeys(validate(text, 'test'), schema), [])
   })
 })

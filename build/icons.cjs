@@ -1,28 +1,13 @@
-// `npm run icons`: resources/icon.svg becomes the icons electron-builder packages — icon.icns
-// for macOS, icon.ico for Windows, icon.png for Linux. Run by Electron, whose Chromium draws
-// the SVG at each size, so small sizes are rendered, not shrunk.
+// `npm run icons`: the icons electron-builder packages — icon.icns for macOS from icon-mac.svg
+// (a tile on Apple's 824 grid, the Dock adds its shadow around it), icon.ico for Windows and
+// icon.png for Linux from icon.svg (the symbol alone, near full bleed: a speck at 16 px otherwise).
+// Run by Electron, whose Chromium draws the SVG at each size, so small sizes are rendered, not shrunk.
 const { app, BrowserWindow } = require('electron')
 const { readFileSync, writeFileSync } = require('node:fs')
 const { join } = require('node:path')
 
 const resources = join(__dirname, '..', 'resources')
 
-/** The rounded square drawn in icon.svg, in its 1024 canvas. */
-const TILE = { size: 745, x: 512.7, y: 513.3 }
-/**
- * The square's size on each system, out of 1024. macOS follows Apple's grid (824, the Dock adds
- * its shadow around it); Windows fills the canvas, or the icon is a speck at 16 px in the taskbar;
- * Linux themes sit in between.
- */
-const TILE_SIZE = { mac: 824, windows: 976, linux: 920 }
-
-/** icon.svg with its square scaled to `size`, centred. */
-function variant(svg, size) {
-  const k = size / TILE.size
-  return svg
-    .replace(/(<svg[^>]*>)/, `$1<g transform="translate(512 512) scale(${k}) translate(${-TILE.x} ${-TILE.y})">`)
-    .replace('</svg>', '</g></svg>')
-}
 const ICO_SIZES = [16, 24, 32, 48, 64, 128, 256]
 /** PNG entries of an .icns file: type, then pixel size. */
 const ICNS_TYPES = [
@@ -94,17 +79,18 @@ app.disableHardwareAcceleration()
 app.whenReady().then(async () => {
   try {
     const svg = readFileSync(join(resources, 'icon.svg'), 'utf-8')
+    const macSvg = readFileSync(join(resources, 'icon-mac.svg'), 'utf-8')
     const window = new BrowserWindow({ show: false, webPreferences: { offscreen: true } })
     await window.loadURL('about:blank')
-    const renderAll = async (system, sizes) => {
+    const renderAll = async (source, sizes) => {
       const pngs = new Map()
-      for (const size of sizes) pngs.set(size, await render(window, variant(svg, TILE_SIZE[system]), size))
+      for (const size of sizes) pngs.set(size, await render(window, source, size))
       return pngs
     }
 
-    const mac = await renderAll('mac', [...new Set(ICNS_TYPES.map(([, size]) => size))])
-    const windows = await renderAll('windows', ICO_SIZES)
-    const linux = await renderAll('linux', [1024])
+    const mac = await renderAll(macSvg, [...new Set(ICNS_TYPES.map(([, size]) => size))])
+    const windows = await renderAll(svg, ICO_SIZES)
+    const linux = await renderAll(svg, [1024])
     writeFileSync(join(resources, 'icon.icns'), icns(mac))
     writeFileSync(join(resources, 'icon.ico'), ico(ICO_SIZES.map((size) => ({ size, png: windows.get(size) }))))
     writeFileSync(join(resources, 'icon.png'), linux.get(1024))

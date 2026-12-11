@@ -1,7 +1,10 @@
 import crossSpawn from 'cross-spawn'
-import { copyFile, mkdtemp, readdir, rm, stat } from 'fs/promises'
+import { createReadStream, createWriteStream } from 'fs'
+import { copyFile, mkdtemp, readdir, readFile, rm, stat } from 'fs/promises'
 import { tmpdir } from 'os'
-import { basename, join, normalize, resolve } from 'path'
+import { basename, dirname, join, normalize, resolve } from 'path'
+import { pipeline } from 'stream/promises'
+import { createGzip } from 'zlib'
 import { hashString } from './fsx'
 import { upstreamOf } from './github'
 import { isAbsolutePath, type ParsedInput } from './source-url'
@@ -40,7 +43,9 @@ function gitEnv(): NodeJS.ProcessEnv {
 export function git(args: string[], cwd: string, env: NodeJS.ProcessEnv = {}, trim = true): Promise<string> {
   return new Promise((resolve, reject) => {
     // A repository's own config can name a program git runs to list changes: not before approval.
-    const child = crossSpawn('git', ['-c', 'core.fsmonitor=false', ...args], { cwd, env: { ...gitEnv(), ...env }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    // Nested repositories keep their own config, which refuseOwnFilters never reads: not entered.
+    // Hooks too: `add` writes an index, and git runs post-index-change from .git/hooks or core.hooksPath.
+    const child = crossSpawn('git', ['-c', 'core.fsmonitor=false', '-c', 'submodule.recurse=false', '-c', `core.hooksPath=${NO_HOOKS}`, ...args], { cwd, env: { ...gitEnv(), ...env }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
     const out: Buffer[] = []
     const err: Buffer[] = []
     child.stdout?.on('data', (d: Buffer) => out.push(d))
@@ -54,7 +59,7 @@ export function git(args: string[], cwd: string, env: NodeJS.ProcessEnv = {}, tr
       if (code === 0) return resolve(trim ? stdout.trim() : stdout)
       const command = args.find((arg) => !arg.startsWith('-')) ?? args[0]
       const stderr = Buffer.concat(err).toString('utf8').trim()
-      reject(new Error(`git ${command} failed: ${stderr || (signal ? `stopped by ${signal}` : `exit code ${code}`)}`))
+      reject(Object.assign(new Error(`git ${command} failed: ${stderr || (signal ? `stopped by ${signal}` : `exit code ${code}`)}`), { exitCode: code }))
     })
   })
 }
@@ -76,19 +81,96 @@ async function gitOr<T>(args: string[], cwd: string, otherwise: T): Promise<stri
 
 const OBJECT_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/
 
-/** The filters Git LFS installs: what a repository's own config may declare. */
-const LFS_FILTER = /^git-lfs (clean|smudge|filter-process)\b/
+/** The filters Git LFS installs, word for word: git runs a filter through a shell, so `git-lfs clean; x` runs x. */
+const LFS_FILTER = /^git-lfs (?:clean -- %f|smudge(?: --skip)? -- %f|filter-process(?: --skip)?)$/
+
+const NO_HOOKS = process.platform === 'win32' ? 'NUL' : '/dev/null'
+
+/** \\host, //host, \\?\UNC, \??\…: a path Windows reaches over the network. */
+const NETWORK = /^["']?\s*(?:[\\/]{2}|[\\/]\?\?[\\/])/
+
+/** A config value as git reads it: quotes dropped, escapes resolved — `""\\\\host` and `"/"/host` are network paths. */
+function configValue(raw: string): string {
+  let out = ''
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i]
+    if (c === '"') continue
+    if (c === '\\' && i + 1 < raw.length) out += raw[++i]
+    else out += c
+  }
+  return out
+}
+
+/**
+ * Git reads a repository's config before any command: an `include.path`, `core.excludesFile` or
+ * alternates on \\host\share make it open that share, and Windows sends the account's NTLM hash to the
+ * host — before approval, even for an ordinary local path. Read here without git; such a folder is refused.
+ */
+export async function refuseNetworkConfig(start: string): Promise<void> {
+  const refuse = (what: string): never => {
+    throw new Error(
+      `${start} has a Git configuration that reaches a network share (${what}): Git would connect to it, and send ` +
+        "your Windows account's credentials, as soon as TryMyDev reads the folder. Remove it, or start a GitHub branch instead."
+    )
+  }
+  const read = (path: string): Promise<string> => readFile(path, 'utf8').catch(() => '')
+  let dir = resolve(start)
+  let gitDir: string | undefined
+  for (;;) {
+    const dotGit = join(dir, '.git')
+    const info = await stat(dotGit).catch(() => undefined)
+    if (info?.isDirectory()) gitDir = dotGit
+    else if (info?.isFile()) {
+      const target = (await read(dotGit)).match(/^gitdir:\s*(.+?)\s*$/m)?.[1]
+      if (target && NETWORK.test(target)) refuse(`.git points at ${target}`)
+      if (target) gitDir = resolve(dir, target)
+    }
+    if (gitDir || dirname(dir) === dir) break
+    dir = dirname(dir)
+  }
+  if (!gitDir) return
+  const common = (await read(join(gitDir, 'commondir'))).trim()
+  if (common && NETWORK.test(common)) refuse(`commondir ${common}`)
+  for (const d of [gitDir, ...(common ? [resolve(gitDir, common)] : [])]) {
+    for (const name of ['config', 'config.worktree']) {
+      for (const raw of (await read(join(d, name))).split(/\r?\n/)) {
+        const line = raw.trim()
+        if (/^\[\s*include(?:if)?\b/i.test(line)) refuse(`an include in .git/${name}`)
+        // Shapes git reads but a line-by-line reading would misjudge: a key on its section's line, a value
+        // continued on the next line. Neither is ever written by git itself.
+        if (/^\[[^\]"]*(?:"(?:[^"\\]|\\.)*")?\s*\]\s*[^\s#;]/.test(line)) refuse(`a key on a section line in .git/${name}`)
+        if (/(?:^|[^\\])(?:\\\\)*\\$/.test(line)) refuse(`a continued line in .git/${name}`)
+        const value = line.match(/^[A-Za-z][\w.-]*\s*=\s*(.*)$/)?.[1]
+        if (value !== undefined && NETWORK.test(configValue(value))) refuse(line)
+      }
+    }
+    for (const line of (await read(join(d, 'objects', 'info', 'alternates'))).split(/\r?\n/)) {
+      if (NETWORK.test(line.trim())) refuse(`alternates ${line.trim()}`)
+    }
+  }
+}
 
 /**
  * A filter the repository's own config declares runs its program on `add`, `archive` and even
  * `status` — before any approval: such a folder is refused. Reading the config runs nothing.
  */
 export async function refuseOwnFilters(top: string): Promise<void> {
-  const out = await gitOr(['config', '--show-scope', '--get-regexp', '^filter\\..*\\.(clean|smudge|process)$'], top, '')
+  await refuseNetworkConfig(top)
+  // Exit code 1 is "no such key"; any other failure — a git too old for --show-scope — refuses.
+  const out = await git(['config', '--show-scope', '--get-regexp', '^filter\\..*\\.(clean|smudge|process)$'], top).catch(
+    (err: Error & { exitCode?: number }) => {
+      if (err.exitCode === 1) return ''
+      if (err instanceof GitMissing) throw err
+      throw new Error(
+        `The Git configuration of ${top} could not be checked for filters, so the folder is not read: ` +
+          `${err.message.split('\n')[0]} (Git 2.26 or later is needed).`
+      )
+    }
+  )
   const own = out
     .split(/\r?\n/)
     .map((line) => line.match(/^(local|worktree)\t(\S+) (.*)$/))
-    .filter((m): m is RegExpMatchArray => m !== null && !LFS_FILTER.test(m[3]))
+    .filter((m): m is RegExpMatchArray => m !== null && !LFS_FILTER.test(m[3].trim()))
     .map((m) => m[2])
   if (own.length > 0) {
     throw new Error(
@@ -145,6 +227,7 @@ export async function resolveLocal(parsed: Extract<ParsedInput, { kind: 'local' 
     throw new Error(`Not an absolute path: ${parsed.path}\nGive the full path of the clone, such as C:\\Users\\me\\code\\project.`)
   }
   await requireFolder(parsed.path)
+  await refuseNetworkConfig(parsed.path)
   const top = await gitOr(['rev-parse', '--show-toplevel'], parsed.path, '')
   if (!top) throw new Error(`${parsed.path} is not inside a Git working tree.`)
   const path = normalize(top)
@@ -184,7 +267,12 @@ async function workingTree(top: string): Promise<string> {
     await copyFile(index, env.GIT_INDEX_FILE).catch((err: NodeJS.ErrnoException) => {
       if (err.code !== 'ENOENT') throw err
     })
-    await git(['add', '--all', '--', '.'], top, env)
+    // `add` runs `git status` inside a tracked submodule, under that submodule's own config.
+    const gitlinks = (await git(['ls-files', '--stage', '-z'], top, env, false))
+      .split('\0')
+      .filter((entry) => entry.startsWith('160000 '))
+      .map((entry) => `:(exclude,literal)${entry.slice(entry.indexOf('\t') + 1)}`)
+    await git(['add', '--all', '--', '.', ...gitlinks], top, env)
     const tree = await git(['write-tree'], top, env)
     if (!OBJECT_RE.test(tree)) throw new Error(`git gave no tree for the working tree of ${top}.`)
     return tree
@@ -202,7 +290,7 @@ async function workingTree(top: string): Promise<string> {
 export async function folderFingerprint(top: string): Promise<string> {
   const parts = [await headCommit(top)]
   const entries = (
-    await git(['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all'], top, {}, false)
+    await git(['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=all'], top, {}, false)
   ).split('\0')
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]
@@ -332,10 +420,19 @@ export async function peekLocal(src: LocalSource, known?: { sha: string; fingerp
   return known && known.fingerprint === fingerprint ? known.sha : fingerprint
 }
 
-/** The same archive GitHub serves: gzipped tar, everything under one top folder. */
+/**
+ * The same archive GitHub serves: gzipped tar, everything under one top folder. Plain tar from
+ * git, gzipped here: `tar.<format>.command` in the repository's config would run its program.
+ */
 export async function archiveLocal(src: LocalSource, object: string, dest: string): Promise<void> {
   if (!OBJECT_RE.test(object)) throw new Error(`Not a git object: ${object}`)
   await requireFolder(src.path)
   await refuseOwnFilters(src.path)
-  await git(['archive', '--format=tar.gz', '--prefix=source/', '-o', dest, object], src.path)
+  const tar = `${dest}.tar`
+  try {
+    await git(['archive', '--format=tar', '--prefix=source/', '-o', tar, object], src.path)
+    await pipeline(createReadStream(tar), createGzip(), createWriteStream(dest))
+  } finally {
+    await rm(tar, { force: true })
+  }
 }

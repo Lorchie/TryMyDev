@@ -1,19 +1,23 @@
 import { app as electronApp, clipboard, dialog, ipcMain, nativeImage, nativeTheme, shell, type BrowserWindow } from 'electron'
+import { takeLink } from './deep-link'
 import { appendFileSync, mkdirSync } from 'fs'
 import { writeFile } from 'fs/promises'
-import { homedir, hostname } from 'os'
-import { basename, dirname, join } from 'path'
+import { homedir } from 'os'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'path'
 import QRCode from 'qrcode'
-import { redactText } from '../overlay/redact'
-import { reportArchive, reportFileName, reportMarkdown, type ReportData } from '../overlay/report'
+import { machineContext, redactText } from '../overlay/redact'
+import { readPull, rememberPull, setCheck } from '../overlay/pull'
+import { reportPage, reportFileName, reportMarkdown, type ReportData } from '../overlay/report'
 import { AndroidDriver } from './android'
 import { agentStatus, claudeCommand, syncAgent } from './agent'
 import { appLog, errorText } from './applog'
+import { failureIssue, failureReport, systemInfo } from './failure-report'
+import { BranchLog } from './logger'
 import { manifestOfApp, refusedFolder, resolveFolders, type FolderView } from './folders'
-import { rateLimit } from './github'
+import { fetchPull, rateLimit, tokenRejected } from './github'
 import * as jobs from './jobs'
-import { validate } from './manifest'
-import { appLogPath, logsDir } from './paths'
+import { committable, validate } from './manifest'
+import { appLogPath, logsDir, pullPath, rootDir } from './paths'
 import { readState } from './provision'
 import * as registry from './registry'
 import { driver, isRunning } from './runner'
@@ -30,8 +34,10 @@ import {
   type Preferences,
   type Theme
 } from './settings'
-import { createShortcut } from './shortcut'
-import { appFor, resolveInput } from './sources'
+import { CLIENTS, clientConfig, isClient } from './external'
+import { FIXES, applyFix, type Fix } from './runtimes/compilers'
+import { createShortcut, hasShortcut, removeShortcut } from './shortcut'
+import { addResolved, appFor, resolveInput } from './sources'
 import { refLabel, sourceName } from './source-url'
 import { prune, usage } from './storage'
 import type { App, Branch, Manifest } from './types'
@@ -77,6 +83,11 @@ function view(): AppView[] {
   }))
 }
 
+function inside(root: string, path: string): boolean {
+  const rel = relative(root, resolve(path))
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
+}
+
 /** Deleting gigabytes takes a while: the list updates at once, the disk follows. */
 function cleanUpLater(): void {
   void prune().catch((err) => appLog(`[storage] cleanup failed: ${errorText(err)}`))
@@ -117,7 +128,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, home: string)
     }
 
     const resolved = await resolveInput(input)
-    registry.addBranch(appFor(resolved, manifest).id, resolved.source)
+    addResolved(appFor(resolved, manifest).id, resolved)
     return view()
   })
 
@@ -130,8 +141,11 @@ export function registerIpc(getWindow: () => BrowserWindow | null, home: string)
   })
 
   handle('apps:remove', (appId: string) => {
+    const app = registry.getApp(appId)
     for (const branch of registry.branches(appId)) {
+      removeShortcut(app, branch)
       jobs.cancel(branch.key)
+      jobs.forget(branch.key)
       forgetBranchSession(branch.key)
     }
     registry.removeApp(appId)
@@ -179,14 +193,40 @@ export function registerIpc(getWindow: () => BrowserWindow | null, home: string)
     return folders(appId)
   })
 
+  /**
+   * How an application runs, as a manifest to edit or save: with a branch, the way that last started it alone —
+   * what its developer would commit. A repository's own manifest wins over any edit.
+   */
+  handle('manifest:get', (appId: string, key?: string) => jobs.manifestText(appId, typeof key === 'string' ? key : undefined))
+  handle('manifest:set', (appId: string, text: string | null) => {
+    registry.setManifest(appId, typeof text === 'string' ? validate(text, 'The manifest') : undefined)
+    return view()
+  })
+  handle('manifest:save', async (text: string) => {
+    validate(text, 'The manifest')
+    const win = getWindow()
+    if (!win) return null
+    const { canceled, filePath } = await dialog.showSaveDialog(win, {
+      title: 'Save the manifest',
+      defaultPath: join(electronApp.getPath('desktop'), 'trymydev.json'),
+      filters: [{ name: 'JSON', extensions: ['json'] }]
+    })
+    if (canceled || !filePath) return null
+    await writeFile(filePath, committable(text), 'utf-8')
+    shell.showItemInFolder(filePath)
+    return basename(filePath)
+  })
+
   handle('branches:add', async (appId: string, input: string) => {
-    const { source } = await resolveInput(input)
-    registry.addBranch(appId, source)
+    addResolved(appId, await resolveInput(input))
     return view()
   })
 
   handle('branches:remove', (key: string) => {
+    const branch = registry.getBranch(key)
+    removeShortcut(registry.getApp(branch.appId), branch)
     jobs.cancel(key)
+    jobs.forget(key)
     forgetBranchSession(key)
     registry.removeBranch(key)
     cleanUpLater()
@@ -224,8 +264,29 @@ export function registerIpc(getWindow: () => BrowserWindow | null, home: string)
     if (!(found instanceof AndroidDriver)) throw new Error('This branch is not running on Android.')
     return found
   }
-  const described = (data: ReportData, description: unknown): string =>
-    typeof description === 'string' ? redactText(description.slice(0, 10_000), { home: homedir(), hostname: hostname() }) : ''
+  const described = (description: unknown): string =>
+    typeof description === 'string' ? redactText(description.slice(0, 10_000), machineContext()) : ''
+
+  /** Where the tester chooses to save a report; null when they cancel. */
+  const saveReport = async (title: string, name: string, page: () => Buffer): Promise<string | null> => {
+    const win = getWindow()
+    if (!win) return null
+    let folder: string
+    try {
+      folder = electronApp.getPath('desktop')
+    } catch {
+      folder = homedir()
+    }
+    const { canceled, filePath } = await dialog.showSaveDialog(win, {
+      title,
+      defaultPath: join(folder, name),
+      filters: [{ name: 'Web page', extensions: ['html'] }]
+    })
+    if (canceled || !filePath) return null
+    await writeFile(filePath, page())
+    shell.showItemInFolder(filePath)
+    return basename(filePath)
+  }
 
   handle('report:start', async (key: string) => {
     const d = android(key)
@@ -242,38 +303,73 @@ export function registerIpc(getWindow: () => BrowserWindow | null, home: string)
 
   handle('report:preview', (key: string, description: string) => {
     const report = reports.get(key)
-    return report ? reportMarkdown(report.data, described(report.data, description)) : ''
+    return report ? reportMarkdown(report.data, described(description)) : ''
   })
 
   handle('report:save', async (key: string, description: string, withScreenshot: boolean) => {
     const report = reports.get(key)
-    const win = getWindow()
-    if (!report || !win) return null
-    let folder: string
-    try {
-      folder = electronApp.getPath('desktop')
-    } catch {
-      folder = homedir()
-    }
-    const { canceled, filePath } = await dialog.showSaveDialog(win, {
-      title: 'Save the bug report',
-      defaultPath: join(folder, reportFileName(report.data.label, report.data.at)),
-      filters: [{ name: 'Zip archive', extensions: ['zip'] }]
-    })
-    if (canceled || !filePath) return null
-    await writeFile(filePath, reportArchive(report.data, described(report.data, description), withScreenshot === false ? undefined : report.screenshot))
-    reports.delete(key)
-    shell.showItemInFolder(filePath)
-    return basename(filePath)
+    if (!report) return null
+    const saved = await saveReport('Save the bug report', reportFileName(report.data.label, report.data.at), () =>
+      reportPage(report.data, described(description), withScreenshot === false ? undefined : report.screenshot)
+    )
+    if (saved) reports.delete(key)
+    return saved
   })
 
   handle('report:close', (key: string) => {
     reports.delete(key)
   })
 
+  // A start that failed: its report is made from the failure TryMyDev showed, never from the window's text.
+  const failed = async (key: string): Promise<Awaited<ReturnType<typeof failureReport>>> => {
+    const error = jobs.lastFailure(key)
+    if (!error) throw new Error('This failure is no longer known: start again to report it.')
+    return failureReport(error)
+  }
+  handle('report:failurePreview', async (key: string) => {
+    const { data, description } = await failed(key)
+    return reportMarkdown(data, description)
+  })
+  handle('report:failureSave', async (key: string) => {
+    const { data, description } = await failed(key)
+    return saveReport('Save the report for the developer', reportFileName(data.label, data.at), () => reportPage(data, description))
+  })
+  // A public issue: the masked report in the form, or in the clipboard when the address cannot hold it all.
+  handle('report:openIssue', async (key: string) => {
+    const { url, full, reported } = await failureIssue(key, jobs.lastFailure(key))
+    if (full) clipboard.writeText(full)
+    openExternalSafely(url)
+    return { reported, copied: full !== undefined }
+  })
+
+  // Only when the tester clicks it, from a failure that asked for it; written to the branch's log.
+  handle('tools:install', (key: string, fix: Fix) => {
+    if (!FIXES.includes(fix)) throw new Error(`Unknown fix: ${String(fix)}`)
+    if (jobs.lastFailure(key)?.fix !== fix) throw new Error('Refused: no failure of this branch asked for it.')
+    const branch = registry.getBranch(key)
+    return applyFix(fix, new BranchLog(branch.appId, key))
+  })
+
+  // External AI: the configuration of each MCP client goes to the clipboard, with the token; the window gets none.
+  handle('external:clients', () => CLIENTS)
+  handle('external:copy', (id: unknown) => {
+    if (!isClient(id)) throw new Error(`Unknown client: ${String(id)}`)
+    const token = agentToken()
+    if (!token) throw new Error('Agent access is off: switch it on first.')
+    clipboard.writeText(clientConfig(id, token))
+  })
+
   handle('branches:shortcut', (key: string) => {
     const branch = registry.getBranch(key)
     return createShortcut(registry.getApp(branch.appId), branch)
+  })
+  handle('branches:hasShortcut', (key: string) => {
+    const branch = registry.getBranch(key)
+    return hasShortcut(registry.getApp(branch.appId), branch)
+  })
+  handle('branches:removeShortcut', (key: string) => {
+    const branch = registry.getBranch(key)
+    removeShortcut(registry.getApp(branch.appId), branch)
   })
 
   /**
@@ -283,8 +379,10 @@ export function registerIpc(getWindow: () => BrowserWindow | null, home: string)
   handle('manifest:approve', async (appId: string, hash: string, key: string) => {
     const branch = registry.getBranch(key)
     if (branch.appId !== appId) throw new Error(`Refused: ${key} is not a branch of ${appId}.`)
+    // Only what the tester was shown: a hash the window makes up, or one from before a restart, approves nothing.
     const shown = jobs.pendingApproval(key)
-    registry.approveApp(branch.appId, hash, branch, shown?.manifestHash === hash ? shown.commands : undefined)
+    if (!shown || shown.manifestHash !== hash) throw new Error('Refused: this approval is no longer the one shown. Start the branch again.')
+    registry.approveApp(branch.appId, hash, branch, shown.commands, shown.installDigest)
     const win = getWindow()
     if (win) await jobs.startBranch(win, key)
   })
@@ -295,7 +393,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, home: string)
 
   const settings = (): Record<string, unknown> => {
     const { error } = agentStatus()
-    return { githubToken: hasGithubToken(), ...preferences(), theme: theme(), ...(error ? { agentError: error } : {}) }
+    return { githubToken: hasGithubToken(), githubTokenRejected: tokenRejected(), ...preferences(), theme: theme(), ...(error ? { agentError: error } : {}) }
   }
   handle('settings:get', () => settings())
   handle('settings:setGithubToken', async (token: string | null) => {
@@ -316,17 +414,25 @@ export function registerIpc(getWindow: () => BrowserWindow | null, home: string)
     nativeTheme.themeSource = setTheme(value)
     return settings()
   })
-  // The token goes from here to the clipboard: the window never holds it.
-  handle('settings:copyAgentCommand', () => {
-    const token = agentToken()
-    if (!token) throw new Error('Agent access is off: switch it on first.')
-    clipboard.writeText(claudeCommand(token))
-  })
   handle('settings:renewAgentToken', () => {
     clipboard.writeText(claudeCommand(renewAgentToken()))
   })
 
   // The folder is found from the registry, never built from what the window sends.
+  // A pull request's text and the tester's ticks; the overlay writes the same file.
+  const pullOf = (key: string): string => {
+    const branch = registry.getBranch(key)
+    return pullPath(branch.appId, branch.key)
+  }
+  handle('pull:get', (key: string) => readPull(pullOf(key)) ?? null)
+  handle('pull:check', (key: string, task: unknown, done: unknown) => setCheck(pullOf(key), task, done))
+  handle('pull:refresh', async (key: string) => {
+    const branch = registry.getBranch(key)
+    const repo = registry.getApp(branch.appId).repo
+    if (branch.kind !== 'github' || !branch.pr || !repo) throw new Error('This branch is no pull request.')
+    return rememberPull(pullOf(key), await fetchPull(repo, branch.pr))
+  })
+
   handle('branches:openLogs', (_appId: string, key: string) => {
     const branch = registry.getBranch(key)
     return shell.openPath(logsDir(branch.appId, branch.key))
@@ -337,9 +443,17 @@ export function registerIpc(getWindow: () => BrowserWindow | null, home: string)
     appendFileSync(path, '')
     return shell.openPath(path)
   })
-  handle('app:reportError', (message: string) => appLog(`[window] ${message}`))
+  handle('app:version', () => electronApp.getVersion())
+  // A `trymydev://` link's GitHub address, once: it only fills the Add box.
+  handle('link:take', () => takeLink())
+  handle('app:copySystemInfo', async () => clipboard.writeText(await systemInfo()))
+  handle('app:reportError', (message: unknown) => appLog(`[window] ${String(message).slice(0, 2_000)}`))
   // The window is sandboxed: the clipboard is reached through here.
   handle('app:copy', (text: string) => clipboard.writeText(text))
-  handle('shell:showItem', (path: string) => shell.showItemInFolder(path))
+  // Only TryMyDev's own files — a branch log — are shown.
+  handle('shell:showItem', (path: string) => {
+    if (typeof path !== 'string' || !inside(rootDir(), path)) throw new Error('Refused: not a TryMyDev file.')
+    shell.showItemInFolder(path)
+  })
   handle('shell:openExternal', (url: string) => openExternalSafely(url))
 }

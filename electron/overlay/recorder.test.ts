@@ -138,6 +138,16 @@ describe('recorder', () => {
     assert.deepEqual(taken(), ['Pressed Ctrl+Z', 'Pressed Enter in input[text] "Search"', 'Pressed Escape'])
   })
 
+  it('takes a character typed with Option or Alt for typing, not a shortcut', () => {
+    const input = element('input', { 'aria-label': 'Search' }, { parent: body })
+    for (const key of ['@', '€', '{', '[', '|', 'ł']) fire('keydown', { target: input, key, altKey: true })
+    fire('keydown', { target: input, key: '~', altKey: true, shiftKey: true })
+    fire('keydown', { target: body, key: 'F4', altKey: true })
+    fire('keydown', { target: body, key: 'k', altKey: true, metaKey: true })
+    fire('keydown', { target: body, key: 'p', altKey: true, ctrlKey: true })
+    assert.deepEqual(taken(), ['Pressed Alt+F4', 'Pressed Cmd+Alt+K', 'Pressed Ctrl+Alt+P'])
+  })
+
   it('records form submissions', () => {
     fire('submit', { target: element('form', { id: 'login' }) })
     assert.deepEqual(taken(), ['Submitted form#login'])

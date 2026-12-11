@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { clipboard, dialog, ipcMain, nativeTheme } from 'electron'
 import { existsSync, readFileSync } from 'node:fs'
+import { hostname, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import { writeJson } from './fsx'
@@ -126,9 +127,22 @@ describe('IPC', () => {
     await assert.rejects(call('manifest:approve', 7, 'o-other', 'hash', 'main-00000000'), /not a branch of o-other/)
   })
 
+  it('approves nothing the tester was not shown', async () => {
+    await assert.rejects(call('manifest:approve', 7, 'o-r', 'made-up', 'main-00000000'), /no longer the one shown/)
+    const saved = JSON.parse(readFileSync(registryPath(), 'utf-8')) as { apps: { id: string; approvals?: unknown[] }[] }
+    assert.equal(saved.apps.find((a) => a.id === 'o-r')?.approvals, undefined)
+  })
+
+  it("reveals TryMyDev's own files only", async () => {
+    await assert.rejects(call('shell:showItem', 7, 'C:\\Windows\\System32\\calc.exe'), /not a TryMyDev file/)
+    await assert.rejects(call('shell:showItem', 7, data), /not a TryMyDev file/)
+    await call('shell:showItem', 7, join(data, 'apps', 'o-r', 'branches', 'main-00000000', 'logs', 'run.log'))
+  })
+
   it('switches a preference, and nothing else', async () => {
     assert.deepEqual(await call('settings:get', 7), {
       githubToken: false,
+      githubTokenRejected: false,
       autoCleanup: true,
       overlay: true,
       agent: false,
@@ -136,6 +150,7 @@ describe('IPC', () => {
     })
     assert.deepEqual(await call('settings:setPreference', 7, 'overlay', false), {
       githubToken: false,
+      githubTokenRejected: false,
       autoCleanup: true,
       overlay: false,
       agent: false,
@@ -181,5 +196,25 @@ describe('IPC', () => {
     await call('shell:openExternal', 7, 'file:///C:/Windows/System32/calc.exe')
     await call('shell:openExternal', 7, 'https://github.com/Comfy-Org/ComfyUI')
     assert.deepEqual(opened.opened, ['https://github.com/Comfy-Org/ComfyUI'])
+  })
+
+  it('tells its version, and copies the system without the user or host name', async () => {
+    assert.equal(await call('app:version', 7), '0.0.0-test')
+    await call('app:copySystemInfo', 7)
+    const text = (clipboard as unknown as { text: string }).text
+    assert.match(text, /^TryMyDev: 0\.0\.0-test\nSystem: .+\nGPU: NVIDIA GeForce RTX 5070/)
+    assert.ok(!text.includes(hostname()) && !text.includes(userInfo().username), text)
+  })
+
+  it('opens an issue without a report for a failure it no longer knows', async () => {
+    const opened = (await import('electron')).shell as unknown as { opened: string[] }
+    const before = opened.opened.length
+    assert.deepEqual(await call('report:openIssue', 7, 'main-00000000'), { reported: false, copied: false })
+    const url = new URL(opened.opened[before])
+    assert.equal(url.origin + url.pathname, 'https://github.com/Lorchie/TryMyDev/issues/new')
+    assert.equal(url.searchParams.get('template'), '1-repo-wont-start.yml')
+    assert.equal(url.searchParams.get('source'), 'https://github.com/o/r/tree/main')
+    assert.equal(url.searchParams.get('report'), null)
+    assert.equal(url.searchParams.get('step'), null)
   })
 })

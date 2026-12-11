@@ -1,20 +1,28 @@
 import type { BrowserWindow } from 'electron'
 import { uptime } from 'os'
 import { appLog } from './applog'
-import { hintFor, tidyTail } from './hints'
-import { BranchLog } from './logger'
+import { explain, tidyTail } from './hints'
+import { BranchLog, causeOf } from './logger'
 import { processImage, processStartTime } from './proc'
-import { ApprovalRequired, checkRemote, patchState, provision, readState } from './provision'
+import { manifestOfApp } from './folders'
+import { manifestHash, resolveManifest, wayOf } from './manifest'
+import { checkoutDir } from './paths'
+import { ApprovalRequired, checkRemote, nextWay, patchState, provision, readState, type Provisioned } from './provision'
 import * as registry from './registry'
-import { adopt, isRunning, launch, stop, untilStopped } from './runner'
+import { adopt, isRunning, launch, stop, untilStopped, type LaunchResult } from './runner'
 import { hasGithubToken } from './settings'
-import { PHASES, type Approval, type Branch, type BranchState, type JobError, type JobEvent, type JobStep } from './types'
+import { tokenRejected } from './github'
+import { PHASES, type Approval, type Manifest, type Branch, type BranchState, type JobError, type JobEvent, type JobStep } from './types'
 
 const jobs = new Map<string, AbortController>()
 /** Jobs still preparing — installing from the download caches — rather than running. */
 const preparing = new Set<string>()
+/** The last failure of each branch — or of an address that never became one — as the tester saw it. */
+const failures = new Map<string, JobError>()
 /** The approval each branch waits for: what the tester was shown, kept with what they approve. */
 const pending = new Map<string, Approval>()
+/** The ways the last start of a branch tried and saw fail, with the manifest they belong to. */
+const triedWays = new Map<string, { hash: string; tried: Provisioned['attempts']['tried'] }>()
 
 /** The phase of `PHASES` each step belongs to; `running` and `done` stay in the one before. */
 const PHASE_OF: Partial<Record<JobStep, number>> = {
@@ -30,8 +38,22 @@ const PHASE_OF: Partial<Record<JobStep, number>> = {
 /** The phase a failure happened in: an application that exits failed at its start. */
 export const phaseOf = (step: JobStep): number => PHASE_OF[step] ?? PHASES.length - 1
 
+/** Where a failure stopped: a project that cannot be read was downloaded, and stopped what installs. */
+export const failurePhase = (step: JobStep): number => (step === 'manifest' ? 1 : phaseOf(step))
+
 export function pendingApproval(key: string): Approval | undefined {
   return pending.get(key)
+}
+
+export function lastFailure(key: string): JobError | undefined {
+  return failures.get(key)
+}
+
+/** A removed branch leaves nothing behind: no approval to give, no fix to install. */
+export function forget(key: string): void {
+  pending.delete(key)
+  failures.delete(key)
+  triedWays.delete(key)
 }
 
 export function busy(key: string): boolean {
@@ -100,14 +122,14 @@ export async function startBranch(win: BrowserWindow, key: string): Promise<Star
     send<JobEvent>(win, 'job:step', { key, step: s, message, percent, since, phase, phaseSince, startedAt, estimate })
   }
 
+  let ways: Provisioned | undefined
   try {
     preparing.add(key)
-    const { manifest, state, toolchain } = await provision(app, branch, log, emit, controller.signal).finally(
-      () => preparing.delete(key)
-    )
+    ways = await provision(app, branch, log, emit, controller.signal).finally(() => preparing.delete(key))
+    const { state, toolchain } = ways
+    let manifest = wayOf(ways.manifest, ways.way)
 
-    emit('launch', `Starting ${manifest.name}…`)
-    const { url, detached, device } = await launch(app, branch, manifest, state, toolchain, log, controller.signal, (code, reason) => {
+    const onExit = (code: number | null, reason?: string): void => {
       jobs.delete(key)
       patchState(app.id, key, { running: undefined })
       send(win, 'branch:updated', { key })
@@ -125,7 +147,38 @@ export async function startBranch(win: BrowserWindow, key: string): Promise<Star
           logPath: log.path
         })
       )
-    }, (message) => emit('launch', message))
+    }
+    // A start that fails before the application is up gives way to the next way the manifest lists.
+    let launched: LaunchResult
+    for (;;) {
+      emit('launch', `Starting ${manifest.name}…`)
+      const mark = log.lineCount
+      const fileMark = await log.fileMark()
+      try {
+        launched = await launch(app, branch, manifest, state, toolchain, log, controller.signal, onExit, (message) => emit('launch', message))
+        break
+      } catch (err) {
+        if (controller.signal.aborted) throw err
+        ways.attempts.failure ??= { error: err, step: 'launch' }
+        ways.attempts.tried.push({
+          way: ways.way,
+          step: 'launch',
+          error: err instanceof Error ? err.message : String(err),
+          cause: causeOf(log.linesSince(mark)) ?? causeOf(await log.fileLinesSince(fileMark))
+        })
+        log.line(`[launch] ${err instanceof Error ? err.message : String(err)}`)
+        const next = await nextWay(ways, ways.way + 1, log, emit, controller.signal)
+        if (next === undefined) throw ways.attempts.failure.error
+        ways.way = next
+        manifest = wayOf(ways.manifest, next)
+      }
+    }
+    const { url, detached, device } = launched
+    // Cancelled as it came up: what started is stopped, and the start is not reported as running.
+    if (controller.signal.aborted) {
+      stop(key)
+      controller.signal.throwIfAborted()
+    }
 
     durations[phase] += Date.now() - phaseSince
     patchState(app.id, key, {
@@ -133,8 +186,10 @@ export async function startBranch(win: BrowserWindow, key: string): Promise<Star
       device,
       lastLaunch: new Date().toISOString(),
       running: detached,
+      way: ways.way,
       ...(worked ? { durations } : {})
     })
+    triedWays.delete(key)
     emit('running', url ? `Running on ${url}` : device ? `${manifest.name} is open on ${device}` : `${manifest.name} is open`)
     send(win, 'branch:updated', { key })
     return { status: 'running', url }
@@ -152,11 +207,16 @@ export async function startBranch(win: BrowserWindow, key: string): Promise<Star
 
     const message = err instanceof Error ? err.message : String(err)
     log.line(`[error] ${message}`)
+    if (ways?.attempts.tried.length) triedWays.set(key, { hash: manifestHash(ways.manifest), tried: ways.attempts.tried })
+    else triedWays.delete(key)
+    // The first failure is the one told, at the step it happened: later ways only tried to get round it.
+    const first = ways?.attempts.failure
+    if (first && first.error === err) step = first.step
     // A cancellation kills the running command, which then reports a failure of
     // its own — the tester asked for it, so it is not worth a pop-up.
     const logTail = log.getTail(30)
     if (controller.signal.aborted) emit('done', 'Cancelled')
-    else fail(win, { key, step, message, logTail, logPath: log.path })
+    else fail(win, { key, step, message, logTail, logPath: log.path }, log.getErrors())
     send(win, 'branch:updated', { key })
     return controller.signal.aborted ? { status: 'cancelled' } : { status: 'failed', message, logTail: tidyTail(logTail) }
   }
@@ -206,7 +266,7 @@ export async function reattach(getWindow: () => BrowserWindow | null): Promise<v
 
 /** Branches checked without the tester asking: local clones always, GitHub ones with a token only. */
 export function checkedFreely(list: Branch[]): Branch[] {
-  return hasGithubToken() ? list : list.filter((branch) => branch.kind === 'local')
+  return hasGithubToken() && !tokenRejected() ? list : list.filter((branch) => branch.kind === 'local')
 }
 
 /** One conditional request per GitHub branch: free with a token, counted without one. A clone is read locally. */
@@ -221,16 +281,63 @@ export async function refresh(win: BrowserWindow, list: Branch[]): Promise<void>
   }
 }
 
-function fail(win: BrowserWindow, error: JobError): void {
+/** A failure for the tester: one sentence first, then what they can do, then the log. */
+export function fail(win: BrowserWindow, error: JobError, errorLines = ''): void {
   appLog(`[job] ${error.key} failed at ${error.step}: ${error.message.split('\n')[0]}`)
-  send<JobError>(win, 'job:error', {
+  const shown: JobError = {
     ...error,
-    phase: phaseOf(error.step),
+    phase: failurePhase(error.step),
     logTail: tidyTail(error.logTail),
-    hint: hintFor(`${error.message}\n${error.logTail}`)
-  })
+    ...explain(error.step, `${error.message}\n${errorLines}\n${error.logTail}`)
+  }
+  failures.set(error.key, shown)
+  send<JobError>(win, 'job:error', shown)
 }
 
 function send<T>(win: BrowserWindow, channel: string, payload: T): void {
   if (!win.isDestroyed()) win.webContents.send(channel, payload)
+}
+
+/**
+ * The manifest as "How it runs" shows it: with a branch, the way that last started it alone;
+ * otherwise the application's, or a template to fill.
+ */
+export function manifestText(
+  appId: string,
+  key?: string
+): { text: string; source?: Manifest['source']; edited: boolean; tried?: string } {
+  const app = registry.getApp(appId)
+  let manifest: Manifest | undefined
+  let way: number | undefined
+  let tried: string | undefined
+  if (key !== undefined) {
+    const branch = registry.getBranch(key)
+    if (branch.appId !== appId) throw new Error(`Refused: ${key} is not a branch of ${appId}.`)
+    try {
+      manifest = resolveManifest(checkoutDir(appId, key), app, branch)
+      const state = readState(appId, key)
+      const hash = manifestHash(manifest)
+      const failed = triedWays.get(key)
+      // After a failed start the whole manifest is shown, with what each way did: not the way that once started.
+      if (failed?.hash === hash) tried = triedText(failed.tried)
+      else if (state.manifestHash === hash) way = state.way
+    } catch {
+      /* nothing downloaded yet, or nothing recognised */
+    }
+  }
+  manifest ??= manifestOfApp(app)
+  const source = manifest?.source
+  const written = manifest && way !== undefined ? wayOf(manifest, way) : manifest
+  const { source: _, ...rest } = written ?? { name: app.name, install: [], build: [], start: { mode: 'web', run: '' } }
+  return { text: JSON.stringify(rest, null, 2), source, edited: app.manifest !== undefined, ...(tried ? { tried } : {}) }
+}
+
+/** What each way of the last start did, the manifest's own `start` being way 0 and its fallbacks 1, 2… */
+export function triedText(tried: Provisioned['attempts']['tried']): string {
+  return tried
+    .map(({ way, step, error, cause }) => {
+      const name = way === 0 ? 'start (way 0)' : `fallbacks[${way - 1}] (way ${way})`
+      return `- ${name}: ${step === 'build' ? 'its build' : 'its start'} failed — ${error.split('\n')[0].slice(0, 300)}${cause ? ` Last error printed: ${cause}` : ''}`
+    })
+    .join('\n')
 }

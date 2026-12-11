@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, readdirSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { after, before, describe, it } from 'node:test'
-import { writeJson } from './fsx'
+import { DEDUPE_MIN_BYTES, writeJson } from './fsx'
 import {
   appDir,
   appSharedDir,
   branchDir,
   cacheDir,
   checkoutDir,
+  formerCheckoutDir,
+  dedupedMarker,
+  filesStore,
   nodeCacheDir,
   nodeModulesStore,
   pythonsDir,
@@ -20,12 +23,13 @@ import {
   storeDir,
   venvStore
 } from './paths'
-import { CACHE_IDLE_MS, ensureFreeSpace, prune, setIdleCachesAside, usage, type UsageEntry } from './storage'
+import { CACHE_IDLE_MS, dedupeStores, ensureFreeSpace, prune, setIdleCachesAside, usage, type UsageEntry } from './storage'
 import { cleanup, useUserData } from './testing'
 
 const kind = process.platform === 'win32' ? 'junction' : 'dir'
 const MAIN = 'main-00000001'
 const GONE = 'gone-00000002'
+const RUNS = 'runs-00000004'
 let data: string
 let legacy: string
 
@@ -44,8 +48,12 @@ before(() => {
   legacy = join(storeDir(), 'python')
   writeJson(registryPath(), {
     apps: [{ id: 'app', name: 'App', addedAt: '' }],
-    branches: [{ key: MAIN, appId: 'app', owner: 'o', repo: 'r', ref: 'main', addedAt: '' }]
+    branches: [
+      { key: MAIN, appId: 'app', owner: 'o', repo: 'r', ref: 'main', addedAt: '' },
+      { key: RUNS, appId: 'app', owner: 'o', repo: 'r', ref: 'runs', addedAt: '' }
+    ]
   })
+  writeJson(statePath('app', RUNS), { running: { pid: 1, image: 'electron.exe' } })
   writeJson(statePath('app', MAIN), { nodeKey: 'kept-node', pythonKey: 'kept-venv' })
 
   put(join(nodeModulesStore('kept-node'), 'dep', 'index.js'), 20_000)
@@ -65,10 +73,20 @@ before(() => {
 
   put(join(checkoutDir('app', MAIN), 'main.js'))
   link(nodeModulesStore('kept-node'), join(checkoutDir('app', MAIN), 'node_modules'))
+  // Since node_modules became a copy made of hard links: the same file under a second name.
+  mkdirSync(join(checkoutDir('app', MAIN), 'copied', 'dep'), { recursive: true })
+  linkSync(join(nodeModulesStore('kept-node'), 'dep', 'index.js'), join(checkoutDir('app', MAIN), 'copied', 'dep', 'index.js'))
 
   // A branch dropped from the registry whose checkout still links to a store in use.
   put(join(checkoutDir('app', GONE), 'main.js'))
   link(nodeModulesStore('kept-node'), join(checkoutDir('app', GONE), 'node_modules'))
+  put(join(branchDir('app', GONE), 'logs', 'start.log'))
+
+  // Sources where versions before 2026-12-02 kept them: one branch stopped, one maybe still running from there.
+  put(join(formerCheckoutDir('app', MAIN), 'main.js'))
+  put(join(formerCheckoutDir('app', RUNS), 'main.js'))
+  // A download under way, beside the checkout.
+  put(join(`${checkoutDir('app', MAIN)}.new`, 'main.js'))
 
   // Short folders: the application's, one a removed application left, and one another
   // profile of the same user owns.
@@ -96,6 +114,9 @@ describe('usage', () => {
     assert.equal(find(/^Python environments · stale-ve/)?.orphan, true)
     assert.equal(find(/^Python environments · kept-ven/)?.orphan, false)
     assert.equal(find(new RegExp(`^App · removed branch ${GONE}$`))?.orphan, true)
+    assert.equal(find(new RegExp(`^App · sources of removed branch ${GONE}$`))?.orphan, true)
+    assert.equal(entries.filter((e) => /sources kept by an earlier version/.test(e.label)).length, 1, 'never those of a branch that may run')
+    assert.equal(find(/sources of removed branch .*\.new/), undefined, 'a download under way is no leftover')
     assert.equal(find(/^Removed application · removed$/)?.orphan, true)
     assert.equal(find(/^App · main$/)?.orphan, false)
     assert.equal(find(/^Runtime · node-22/)?.orphan, false)
@@ -105,6 +126,19 @@ describe('usage', () => {
     assert.equal(find(/^Removed application · removed · short-path folder$/)?.orphan, true)
     assert.equal(entries.some((e) => e.path === join(shortRoot(), 'else')), false, 'another profile owns it')
     for (let i = 1; i < entries.length; i++) assert.ok(entries[i - 1].bytes >= entries[i].bytes)
+  })
+
+  it('keeps a short folder a registered application maps to, whoever claimed it first', async () => {
+    // Two applications sharing the four characters: the first claimant was removed, the other still uses it.
+    const owner = shortOwnerPath(shortDir('app'))
+    const kept = readFileSync(owner, 'utf-8')
+    writeJson(owner, { root: data, appId: 'first-claimant' })
+    try {
+      const entries = await usage()
+      assert.equal(entries.some((e) => /first-claimant · short-path folder/.test(e.label)), false)
+    } finally {
+      writeFileSync(owner, kept)
+    }
   })
 
   it('groups what it reports: each application with its branches, then tools, environments, caches and leftovers', async () => {
@@ -127,9 +161,11 @@ describe('usage', () => {
     assert.deepEqual(pythons.map((e) => e.label), ['Runtime · cpython-3.13.7-windows-x86_64-none'])
   })
 
-  it('does not count a store once more for each branch linking to it', async () => {
-    const branch = (await usage()).find((e) => e.label === 'App · main')
+  it('does not count a store once more for each branch linking to it, by a junction or by hard links', async () => {
+    const entries = await usage()
+    const branch = entries.find((e) => e.label === 'App · main')
     assert.ok(branch && branch.bytes < 20_000, `branch counted ${branch?.bytes} bytes`)
+    assert.ok((entries.find((e) => /^Node dependencies · kept-nod/.test(e.label))?.bytes ?? 0) >= 20_000, 'counted for the store')
   })
 })
 
@@ -140,6 +176,10 @@ describe('prune', () => {
     assert.equal(existsSync(nodeCacheDir('stale-node')), false)
     assert.equal(existsSync(venvStore('stale-venv')), false)
     assert.equal(existsSync(branchDir('app', GONE)), false)
+    assert.equal(existsSync(checkoutDir('app', GONE)), false)
+    assert.equal(existsSync(formerCheckoutDir('app', MAIN)), false)
+    assert.ok(existsSync(formerCheckoutDir('app', RUNS)), 'an application that may run from there keeps its sources')
+    assert.ok(existsSync(`${checkoutDir('app', MAIN)}.new`), 'a download under way is kept')
     assert.equal(existsSync(appDir('removed')), false)
     assert.equal(existsSync(shortDir('removed')), false)
     assert.ok(existsSync(join(shortDir('app'), 'ext', 'torch.pyd')))
@@ -211,5 +251,30 @@ describe('ensureFreeSpace', () => {
 
   it('lets a start go on where the free space cannot be known', async () => {
     await ensureFreeSpace(join(data, 'no', 'such', 'folder'), Number.MAX_SAFE_INTEGER)
+  })
+})
+
+describe('dependency files shared between projects', () => {
+  const ino = (path: string): bigint => statSync(path, { bigint: true }).ino
+
+  it('links the trees installed before once, then sweeps what removed trees leave', async () => {
+    for (const key of ['shared-a', 'shared-b']) {
+      put(join(nodeModulesStore(key), 'lodash', 'index.js'), DEDUPE_MIN_BYTES)
+      put(join(nodeModulesStore(key), `only-${key}`, 'index.js'))
+      writeFileSync(join(nodeModulesStore(key), `only-${key}`, 'index.js'), `only in ${key}`)
+      writeFileSync(join(nodeCacheDir(key), '.installed'), key)
+    }
+    put(join(nodeModulesStore('half-done'), 'lodash', 'index.js'), DEDUPE_MIN_BYTES)
+
+    assert.equal(await dedupeStores(), DEDUPE_MIN_BYTES)
+    assert.equal(ino(join(nodeModulesStore('shared-a'), 'lodash', 'index.js')), ino(join(nodeModulesStore('shared-b'), 'lodash', 'index.js')))
+    assert.ok(existsSync(dedupedMarker('shared-b')))
+    assert.equal(existsSync(dedupedMarker('half-done')), false, 'an unfinished install is left alone')
+    assert.equal(await dedupeStores(), 0, 'once only')
+
+    // Nothing references these trees: prune removes them, then the files they shared.
+    await prune()
+    assert.equal(existsSync(nodeCacheDir('shared-a')), false)
+    assert.deepEqual(readdirSync(filesStore()).flatMap((dir) => readdirSync(join(filesStore(), dir))), [])
   })
 })

@@ -4,7 +4,7 @@ import { uptime } from 'node:os'
 import { basename } from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import { writeJson } from './fsx'
-import { reattach } from './jobs'
+import { reattach, triedText } from './jobs'
 import { registryPath } from './paths'
 import { patchState, readState } from './provision'
 import { killTree, processImage, processStartTime } from './proc'
@@ -81,5 +81,19 @@ describe('reattach', () => {
     await until(() => updates.includes('alive-00000000'), 10_000)
     assert.equal(isRunning('alive-00000000'), false)
     assert.equal(readState('app', 'alive-00000000').running, undefined)
+  })
+})
+
+describe('triedText', () => {
+  it('names each failed way as the manifest does, its first line only, and what it printed last', () => {
+    const text = triedText([
+      { way: 0, step: 'launch', error: 'python runserver.py stopped with code 1\nTraceback…', cause: 'ValueError: SECRET_KEY is not set' },
+      { way: 2, step: 'build', error: 'npm run build failed' }
+    ])
+    assert.equal(
+      text,
+      '- start (way 0): its start failed — python runserver.py stopped with code 1 Last error printed: ValueError: SECRET_KEY is not set\n' +
+        '- fallbacks[1] (way 2): its build failed — npm run build failed'
+    )
   })
 })

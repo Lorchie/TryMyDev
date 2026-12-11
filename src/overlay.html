@@ -4,21 +4,15 @@
     <meta charset="UTF-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:"
+      content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data: https://github.com https://*.githubusercontent.com https://github-production-user-asset-6210df.s3.amazonaws.com"
     />
     <title>TryMyDev overlay</title>
   </head>
   <body>
     <button id="toggle" type="button" title="TryMyDev tools — drag to move" aria-label="TryMyDev tools" aria-expanded="false">
-      <svg viewBox="0 0 100 100" width="24" height="24" aria-hidden="true">
-        <mask id="cut" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100">
-          <rect width="100" height="100" fill="#fff" />
-          <path d="M36 38 V62 M36 45 Q36 50 44 50 H50" fill="none" stroke="#000" stroke-width="5" stroke-linecap="round" />
-          <circle cx="36" cy="38" r="5" />
-          <circle cx="36" cy="62" r="5" />
-          <circle cx="53" cy="50" r="5.5" />
-        </mask>
-        <path mask="url(#cut)" d="M28 24 L74 50 L28 76 Z" fill="currentColor" stroke="currentColor" stroke-width="12" stroke-linejoin="round" />
+      <svg viewBox="7 7 86 86" width="24" height="24" aria-hidden="true">
+        <path d="M46.5 43.5L46.5 10.53A3 3 0 0 0 43.01 7.57A43 43 0 0 0 7.57 43.01A3 3 0 0 0 10.53 46.5L43.5 46.5A3 3 0 0 0 46.5 43.5ZM53.5 56.5L53.5 89.47A3 3 0 0 0 56.99 92.43A43 43 0 0 0 92.43 56.99A3 3 0 0 0 89.47 53.5L56.5 53.5A3 3 0 0 0 53.5 56.5Z" fill="currentColor" />
+        <path d="M54.75 43.5L54.75 10.53A1.75 1.75 0 0 1 56.78 8.8A41.75 41.75 0 0 1 91.2 43.22A1.75 1.75 0 0 1 89.47 45.25L56.5 45.25A1.75 1.75 0 0 1 54.75 43.5ZM45.25 56.5L45.25 89.47A1.75 1.75 0 0 1 43.22 91.2A41.75 41.75 0 0 1 8.8 56.78A1.75 1.75 0 0 1 10.53 54.75L43.5 54.75A1.75 1.75 0 0 1 45.25 56.5Z" fill="none" stroke="currentColor" stroke-width="3" stroke-linejoin="round" />
       </svg>
     </button>
 
@@ -31,6 +25,22 @@
         <button class="close" type="button" title="Close" aria-label="Close" data-close>×</button>
       </header>
       <div id="tools"></div>
+    </section>
+
+    <section id="pull" class="card" aria-label="Pull request">
+      <header>
+        <div>
+          <h2 id="pull-title"></h2>
+          <div class="sub" id="pull-sub"></div>
+        </div>
+        <button class="close" type="button" title="Close" aria-label="Close" data-close>×</button>
+      </header>
+      <div class="body pull-text" id="pull-text"></div>
+      <p class="error" id="pull-error" hidden></p>
+      <footer>
+        <button type="button" class="secondary" id="pull-back">Back</button>
+        <button type="button" class="primary" id="pull-open">Open on GitHub</button>
+      </footer>
     </section>
 
     <section id="report" class="card" aria-label="Report a bug">
@@ -53,11 +63,11 @@
         <img id="screenshot-preview" alt="Screenshot of the application" />
         <div class="section">What will be saved</div>
         <details open>
-          <summary>report.md</summary>
+          <summary>Report</summary>
           <pre id="markdown"></pre>
         </details>
         <details id="logs-block">
-          <summary>logs.txt</summary>
+          <summary>Full log</summary>
           <pre id="logs"></pre>
         </details>
         <p class="note">

@@ -18,7 +18,8 @@ export type ParsedInput =
       ref?: string
     }
 
-const OWNER_RE = '[A-Za-z0-9_.-]+'
+/** An owner or repository name — never `.` or `..`, which an address would read as a folder above. */
+const OWNER_RE = '(?!\\.{1,2}(?:[/@]|$))[A-Za-z0-9_.-]+'
 
 /** Absolute on this system: a drive or a network share on Windows, the root elsewhere. */
 export function isAbsolutePath(path: string): boolean {

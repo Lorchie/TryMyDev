@@ -5,10 +5,12 @@ import { pathToFileURL } from 'url'
 import { syncAgent } from './agent'
 import { appLog, errorText } from './applog'
 import { registerIpc } from './ipc'
-import { checkedFreely, reattach, refresh, startBranch } from './jobs'
+import { PROTOCOL, keepLink, linkIn, linkTarget } from './deep-link'
+import { killSteps } from './proc'
+import { checkedFreely, fail, reattach, refresh, startBranch } from './jobs'
 import * as registry from './registry'
 import { confine, restrictPermissions } from './security'
-import { appFor, resolveInput } from './sources'
+import { addResolved, appFor, resolveInput } from './sources'
 import {
   appIcon,
   appLogPath,
@@ -20,7 +22,8 @@ import {
   storeDir
 } from './paths'
 import { preferences, theme } from './settings'
-import { prune, setIdleCachesAside } from './storage'
+import { dedupeStores, prune, setIdleCachesAside } from './storage'
+import { removeOwnLoginItems } from './login-items'
 import { PRODUCT } from './types'
 
 let mainWindow: BrowserWindow | null = null
@@ -82,6 +85,7 @@ function createWindow(argv: string[] = process.argv): void {
   mainWindow.on('ready-to-show', () => {
     mainWindow?.show()
     void autoStart(argv)
+    if (keepLink(linkIn(argv))) announceLink()
   })
   // A web application's window may keep TryMyDev alive after this one is gone.
   mainWindow.on('closed', () => {
@@ -98,15 +102,23 @@ function createWindow(argv: string[] = process.argv): void {
  * so a tester can keep a desktop shortcut for the one branch they follow.
  * An unapproved manifest still stops for review.
  */
+/** A `trymydev://` link arrived: the window takes its address into the Add box (deep-link.ts). */
+function announceLink(): void {
+  if (!mainWindow) return
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.focus()
+  mainWindow.webContents.send('link:open')
+}
+
 async function autoStart(argv: string[] = process.argv): Promise<void> {
   const arg = argv.find((a) => a.startsWith('--start='))?.slice('--start='.length)
   if (!arg || !mainWindow) return
   try {
     const resolved = await resolveInput(arg)
-    const branch = registry.addBranch(appFor(resolved).id, resolved.source)
+    const branch = addResolved(appFor(resolved).id, resolved)
     await startBranch(mainWindow, branch.key)
   } catch (err) {
-    mainWindow.webContents.send('job:error', {
+    fail(mainWindow, {
       key: arg,
       step: 'resolve',
       message: err instanceof Error ? err.message : String(err),
@@ -158,6 +170,15 @@ async function registryUsable(): Promise<boolean> {
  * The caches are set aside before anything can install; the deleting goes on in the
  * background, under the same locks as installs.
  */
+/** Trees installed before files were shared are linked once, in the background. */
+function shareDependencyFiles(): void {
+  void dedupeStores()
+    .then((bytes) => {
+      if (bytes > 0) appLog(`[storage] dependency files shared between projects: ${(bytes / 1024 ** 3).toFixed(2)} GB freed`)
+    })
+    .catch((err) => appLog(`[storage] sharing dependency files failed: ${errorText(err)}`))
+}
+
 async function cleanUpAtStart(): Promise<void> {
   const setAside = await setIdleCachesAside()
   if (setAside.length > 0) appLog(`[storage] idle download caches set aside: ${setAside.join(', ')}`)
@@ -171,6 +192,13 @@ async function cleanUpAtStart(): Promise<void> {
 if (!app.requestSingleInstanceLock()) {
   app.quit()
 } else {
+  // Installed, links on pull requests open TryMyDev; unpackaged, the system would start a bare electron.exe.
+  if (app.isPackaged) app.setAsDefaultProtocolClient(PROTOCOL)
+  // macOS hands links over as an event, possibly before the window exists: kept until the window takes it.
+  app.on('open-url', (event, url) => {
+    event.preventDefault()
+    if (keepLink(linkTarget(url))) announceLink()
+  })
   app.on('second-instance', (_event, argv) => {
     // Closed while a web application's window kept TryMyDev running: opened again, not ignored.
     if (!mainWindow) {
@@ -180,6 +208,7 @@ if (!app.requestSingleInstanceLock()) {
     if (mainWindow.isMinimized()) mainWindow.restore()
     mainWindow.focus()
     void autoStart(argv)
+    if (keepLink(linkIn(argv))) announceLink()
   })
 
   app.whenReady().then(async () => {
@@ -187,6 +216,9 @@ if (!app.requestSingleInstanceLock()) {
     appLog(`[app] ${PRODUCT.name} ${app.getVersion()} started`)
     // Packaged, the bundle's .icns is the Dock icon; unpackaged, it would be Electron's.
     if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(appIcon())
+    // Unpackaged on Windows, the taskbar groups the window under electron.exe and shows its logo;
+    // an ID of our own makes it show the window's icon.
+    if (process.platform === 'win32' && !app.isPackaged) app.setAppUserModelId('com.trymydev.dev')
     // Electron grants every permission a page asks for; the TryMyDev window needs none.
     restrictPermissions(session.defaultSession)
 
@@ -197,7 +229,9 @@ if (!app.requestSingleInstanceLock()) {
     )
     if (moved > 0) appLog(`[app] ${moved} branch folder(s) moved to short keys`)
     await reattach(() => mainWindow)
+    void removeOwnLoginItems()
     if (preferences().autoCleanup) await cleanUpAtStart()
+    shareDependencyFiles()
 
     registerIpc(() => mainWindow, home)
     createWindow()
@@ -226,6 +260,7 @@ if (!app.requestSingleInstanceLock()) {
   })
 
   // Applications we started are detached on purpose: closing TryMyDev leaves
-  // them running.
+  // them running. An install or a build it was waiting on does not outlive it.
   app.on('window-all-closed', () => app.quit())
+  app.on('will-quit', () => killSteps())
 }

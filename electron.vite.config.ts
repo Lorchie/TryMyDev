@@ -6,6 +6,8 @@ export default defineConfig({
   main: {
     plugins: [externalizeDepsPlugin()],
     build: {
+      // Electron's unpatched fs, a module of its own.
+      rollupOptions: { external: ['original-fs'] },
       lib: {
         entry: {
           index: resolve('electron/main/index.ts'),

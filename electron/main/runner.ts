@@ -1,19 +1,22 @@
 import { app as electronApp, BrowserWindow } from 'electron'
 import { spawn, type ChildProcess } from 'child_process'
-import { closeSync, existsSync, openSync, readFileSync } from 'fs'
+import { closeSync, existsSync, openSync, readFileSync, readSync, rmSync, statSync } from 'fs'
 import { mkdir } from 'fs/promises'
 import { createConnection, createServer } from 'net'
-import { homedir, hostname, networkInterfaces } from 'os'
-import { basename, join } from 'path'
+import { networkInterfaces } from 'os'
+import { basename, join, relative } from 'path'
 import { AgentTarget, type AgentLinkInfo } from '../overlay/agent'
 import { attachOverlay, type OverlayOptions } from '../overlay/attach'
-import { redactText } from '../overlay/redact'
+import { machineContext, redactText } from '../overlay/redact'
 import type { ReportSource } from '../overlay/report'
+import { rememberPull } from '../overlay/pull'
 import { Journal, watchContents } from '../overlay/journal'
+import { readRelaunch, RELAUNCH_FILE } from '../overlay/relaunch'
 import { AndroidDriver, launchAndroid, findApk, stillRunning, stopAndroid, type AndroidLaunch } from './android'
 import { Driver, type AppDriver } from './drive'
 import { folderPaths, missingChosen, resolveFolders } from './folders'
-import { startFor } from './manifest'
+import { startDir, startFor } from './manifest'
+import { fetchPull } from './github'
 import { writeJson } from './fsx'
 import {
   appShared,
@@ -24,6 +27,7 @@ import {
   checkoutDir,
   overlayFiles,
   overlaySettingsPath,
+  pullPath,
   rootDir,
   shortDir,
   shortOwnerPath
@@ -32,17 +36,21 @@ import { localChannel, pipeChannel } from './link'
 import { refLabel, sourceLabel } from './source-url'
 import { preferences } from './settings'
 import {
+  abortable,
   buildEnv,
   capture,
   isAlive,
   killTree,
+  processImage,
+  processStartTime,
   startProcess,
   type RunContext,
   type Toolchain
 } from './proc'
 import { branchSession, confine } from './security'
+import { removeOwnLoginItems } from './login-items'
 import { placeSeeds } from './seed'
-import type { BranchLog } from './logger'
+import { type BranchLog, stripAnsi } from './logger'
 import type { App, Branch, BranchState, Manifest } from './types'
 
 interface Running {
@@ -58,6 +66,8 @@ interface Running {
   onStop?: () => void
   /** Called once its process is gone. */
   gone?: Array<() => void>
+  /** Why TryMyDev stopped it: its main script threw while loading. */
+  failure?: string
 }
 
 const running = new Map<string, Running>()
@@ -66,6 +76,8 @@ function forget(key: string): void {
   const entry = running.get(key)
   running.delete(key)
   for (const done of entry?.gone ?? []) done()
+  // What the application registered to start with Windows goes with it.
+  if (entry) void removeOwnLoginItems()
 }
 
 export function isRunning(key: string): boolean {
@@ -109,9 +121,10 @@ export function stop(key: string): void {
  */
 export function reportSource(branch: Branch, state: BranchState, log: BranchLog): ReportSource {
   return {
-    source: redactText(sourceLabel(branch), { home: homedir(), hostname: hostname() }),
+    source: redactText(sourceLabel(branch), machineContext()),
     commit: state.builtSha ?? state.sha,
-    log: log.path
+    log: log.path,
+    ...(branch.kind === 'github' && branch.pr ? { pull: pullPath(branch.appId, branch.key) } : {})
   }
 }
 
@@ -121,6 +134,23 @@ export interface LaunchResult {
   detached?: BranchState['running']
   /** The Android device it runs on. */
   device?: string
+}
+
+/**
+ * A pull request added before its text was kept has none: read once at its next start, so the
+ * overlay shows it. One GitHub call, never repeated once the file exists; a failure starts anyway.
+ */
+async function pullTextOnce(app: App, branch: Branch, log: BranchLog, signal: AbortSignal): Promise<void> {
+  if (branch.kind !== 'github' || !branch.pr || !app.repo) return
+  const path = pullPath(app.id, branch.key)
+  if (existsSync(path)) return
+  try {
+    const text = await abortable(fetchPull(app.repo, branch.pr), signal)
+    rememberPull(path, text)
+  } catch (err) {
+    if (signal.aborted) throw err
+    log.line(`[pull] description not read: ${err instanceof Error ? err.message : String(err)}`)
+  }
 }
 
 export async function launch(
@@ -135,6 +165,7 @@ export async function launch(
   onExit: (code: number | null, reason?: string) => void,
   say: (message: string) => void = () => undefined
 ): Promise<LaunchResult> {
+  signal.throwIfAborted()
   const checkout = checkoutDir(app.id, branch.key)
   const data = branchDataDir(app.id, branch.key)
   await mkdir(data, { recursive: true })
@@ -177,8 +208,14 @@ export async function launch(
     if (share.env) extraEnv[share.env] = appShared(app.id, share.path)
   }
 
-  const ctx: RunContext = { toolchain, cwd: checkout, log, extraEnv }
+  await pullTextOnce(app, branch, log, signal)
+  // Cancelled while the seeds were placed: nothing starts. Past this point each mode starts at once.
+  signal.throwIfAborted()
+
   const start = startFor(manifest)
+  const root = startDir(checkout, start)
+  if (!existsSync(root)) throw new Error(`The start's folder, ${relative(checkout, root)}, is not in the sources.`)
+  const ctx: RunContext = { toolchain, cwd: root, log, extraEnv }
   const label = `${manifest.name} · ${refLabel(branch)}`
   const { page, preload } = overlayFiles()
   // Switched off in Settings, the application starts exactly as it would without TryMyDev's tools.
@@ -196,18 +233,33 @@ export async function launch(
   const agent = overlay !== undefined && preferences().agent
 
   if (start.mode === 'electron') {
+    // Checked at every start, a cached one too: Electron would show a dialog and wait.
+    const main = missingMain(root)
+    if (main) {
+      throw new Error(
+        `package.json starts the application from ${main}, which the build did not produce.\n` +
+          'The project needs a "build" script that writes it, or a manifest naming its build commands.'
+      )
+    }
     const bin = state.electronBinary ?? process.execPath
     const link = agent ? pipeChannel() : undefined
+    const relaunches = join(branchDir(app.id, branch.key), 'relaunch.json')
+    rmSync(relaunches, { force: true })
     let child: ChildProcess
+    const launchedAt = Date.now()
     try {
-      child = toLogFile(log, (fd) => launchElectron(bin, checkout, data, overlay, link?.info, ctx, fd))
+      child = toLogFile(log, (fd) => launchElectron(bin, root, data, overlay, link?.info, relaunches, ctx, fd))
     } catch (err) {
       link?.channel.close()
       throw err
     }
     const driver = link ? new Driver(link.channel) : undefined
     if (driver) log.line('[launch] agent access on')
-    track(branch.key, { child, pid: child.pid ?? 0, driver }, onExit, log)
+    const entry = { child, pid: child.pid ?? 0, driver }
+    const follow = followRelaunches(branch.key, relaunches, { image: basename(bin).toLowerCase(), since: launchedAt }, log, onExit)
+    const started = trackStart(branch.key, entry, follow, log)
+    watchLoadError(entry, log)
+    await started(signal)
     return { detached: identity(child) }
   }
 
@@ -223,10 +275,12 @@ export async function launch(
     const port = await freePort(start.port ?? 8081)
     // Non-interactive: nothing asks the tester a question in a terminal they do not see.
     const env = { ...extraEnv, CI: '1', EXPO_NO_TELEMETRY: '1' }
+    signal.throwIfAborted()
     const child = startProcess(substitute(start.run, port), { ...ctx, extraEnv: env, signal })
     let url: string
     try {
       const served = await waitForUrl(child, port, log)
+      signal.throwIfAborted()
       url = expoUrl(served, port)
     } catch (err) {
       killTree(child)
@@ -239,7 +293,7 @@ export async function launch(
 
   if (start.mode === 'command') {
     const child = toLogFile(log, (fd) => startProcess(start.run, ctx, fd))
-    track(branch.key, { child, pid: child.pid ?? 0 }, onExit, log)
+    await trackStart(branch.key, { child, pid: child.pid ?? 0 }, onExit, log)(signal)
     return { detached: identity(child) }
   }
 
@@ -247,11 +301,18 @@ export async function launch(
   // manifest's port is simply where the server is expected.
   const templated = start.run.includes('{port}') || (start.url ?? '').includes('{port}')
   const port = templated ? await freePort(start.port) : start.port
+  // Something already there would answer at once, and the window would open on it. This branch's own
+  // server never is: a branch running is not started again.
+  if (!templated && port !== undefined && (await answersAnywhere(port))) {
+    throw new Error(`Port ${port} is already in use by another program: close it, then start again.`)
+  }
+  signal.throwIfAborted()
   const child = startProcess(substitute(start.run, port), { ...ctx, signal })
 
   let url: string
   try {
     url = start.url ? substitute(start.url, port) : await waitForUrl(child, port, log)
+    signal.throwIfAborted()
   } catch (err) {
     killTree(child)
     throw err
@@ -281,7 +342,7 @@ export function adopt(key: string, pid: number, onExit: () => void): void {
 function track(
   key: string,
   entry: Running & { child: ChildProcess },
-  onExit: (code: number | null) => void,
+  onExit: (code: number | null, reason?: string) => void,
   log: BranchLog
 ): void {
   running.set(key, entry)
@@ -291,13 +352,194 @@ function track(
     entry.driver?.close()
     closeWindow(entry.window)
     log.line(`[launch] stopped (code ${code})`)
-    onExit(entry.stopped ? null : code)
+    if (entry.failure) onExit(code || 1, entry.failure)
+    else onExit(entry.stopped ? null : code)
   })
   entry.window?.on('closed', () => {
     if (!running.has(key)) return
     entry.stopped = true
     killTree(entry.child)
   })
+}
+
+/** How long the process Electron starts after a relaunch has to say its PID. */
+export const RELAUNCH_WAIT_MS = 15_000
+const RELAUNCH_POLL_MS = 250
+const ALIVE_POLL_MS = 1000
+
+/**
+ * An application that relaunched itself (mockoon's dev build, at every hot reload) ends with code 0 while
+ * the process Electron started after it runs on: that one is followed instead, by its PID — and the one
+ * after it, if it relaunches too. Only an injected application notes its relaunches (`inject.ts`).
+ *
+ * The note is written by the branch's code: the PID it names is followed — and killed by Stop — only if it
+ * runs the launched Electron and started after the process it replaces (`isSuccessor`).
+ */
+function followRelaunches(
+  key: string,
+  file: string,
+  expected: { image: string; since: number },
+  log: BranchLog,
+  onExit: (code: number | null, reason?: string) => void
+): (code: number | null, reason?: string) => void {
+  let since = expected.since
+  // `endedPid`: the followed process that ended — the note may still name the one before it.
+  const ended = (code: number | null, reason?: string, endedPid?: number): void => {
+    const note = code === 0 ? readRelaunch(file) : undefined
+    const from = endedPid === undefined || note?.relaunching === endedPid ? note?.relaunching : undefined
+    if (from === undefined) return onExit(code, reason)
+    // Stop pressed while the next process is not known yet: it is stopped as soon as it is.
+    const entry: Running = { pid: from, onStop: () => undefined }
+    running.set(key, entry)
+    void relaunchedPid(file, from).then(async (pid) => {
+      const startedAt = pid === undefined ? undefined : await isSuccessor(pid, expected.image, since)
+      if (running.get(key) !== entry) return
+      if (pid === undefined || startedAt === undefined) {
+        forget(key)
+        log.line(
+          pid === undefined
+            ? '[launch] the application asked for a relaunch, but no new process said so'
+            : `[launch] the application named PID ${pid} as its relaunch, which is not a new ${expected.image}: not followed`
+        )
+        return onExit(entry.stopped ? null : code, reason)
+      }
+      since = startedAt
+      log.line(`[launch] relaunched itself: following PID ${pid}`)
+      entry.pid = pid
+      entry.onStop = undefined
+      if (entry.stopped) killTree(pid)
+      const timer = setInterval(() => {
+        if (isAlive(pid)) return
+        clearInterval(timer)
+        forget(key)
+        log.line('[launch] stopped')
+        ended(entry.stopped ? null : 0, undefined, pid)
+      }, ALIVE_POLL_MS)
+      timer.unref()
+    })
+  }
+  return ended
+}
+
+/** `ps -o lstart` gives whole seconds. */
+const START_TIME_SLACK_MS = 1_500
+
+/**
+ * When `pid` started, if it is alive, runs `image` and started after `since` — what a process Electron
+ * relaunched is. Otherwise undefined: the tester's editor, or TryMyDev itself, named by a branch.
+ */
+export async function isSuccessor(pid: number, image: string, since: number): Promise<number | undefined> {
+  if (!isAlive(pid) || (await processImage(pid)) !== image) return undefined
+  const startedAt = await processStartTime(pid)
+  return startedAt !== undefined && startedAt >= since - START_TIME_SLACK_MS ? startedAt : undefined
+}
+
+/** The PID the next process wrote, other than the one that asked; undefined after `RELAUNCH_WAIT_MS`. */
+export async function relaunchedPid(file: string, from: number, ms = RELAUNCH_WAIT_MS): Promise<number | undefined> {
+  const until = Date.now() + ms
+  for (;;) {
+    const pid = readRelaunch(file)?.pid
+    if (pid !== undefined && pid !== from) return pid
+    if (Date.now() >= until) return undefined
+    await new Promise((resolve) => setTimeout(resolve, RELAUNCH_POLL_MS))
+  }
+}
+
+/**
+ * A window or a command has no address to wait for: one ending in error this soon did not start, and the
+ * next way the manifest lists is tried (BoostNote's `dev:electron` without its `.env`, wav2bar's arguments).
+ */
+export const EARLY_EXIT_MS = 10_000
+
+/**
+ * Tracks an application with no address, and returns the wait for its first seconds: it throws when the
+ * application ends in error within them. One that closes cleanly that soon is told as closed, after the
+ * start returned.
+ */
+function trackStart(
+  key: string,
+  entry: Running & { child: ChildProcess },
+  onExit: (code: number | null, reason?: string) => void,
+  log: BranchLog
+): (signal: AbortSignal) => Promise<void> {
+  let early = true
+  let closed: (exit: { code: number | null; reason?: string }) => void = () => {}
+  const ended = new Promise<{ code: number | null; reason?: string }>((resolve) => (closed = resolve))
+  track(key, entry, (code, reason) => (early ? closed({ code, reason }) : onExit(code, reason)), log)
+  return async (signal) => {
+    let timer: NodeJS.Timeout | undefined
+    let aborted = (): void => {}
+    const up = new Promise<'up'>((resolve) => {
+      timer = setTimeout(() => resolve('up'), EARLY_EXIT_MS)
+      aborted = () => resolve('up')
+      if (signal.aborted) resolve('up')
+      signal.addEventListener('abort', aborted, { once: true })
+    })
+    const outcome = await Promise.race([ended, up]).finally(() => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', aborted)
+    })
+    early = false
+    if (outcome === 'up') return
+    const { code, reason } = outcome
+    if (code) throw new Error(entry.failure ?? `The application stopped (code ${code}) within ${EARLY_EXIT_MS / 1000} seconds of its start.`)
+    setImmediate(() => onExit(code, reason))
+  }
+}
+
+/** What Electron prints before the dialog it shows when an application's main script throws. */
+export const LOAD_ERROR = 'App threw an error during load'
+const LOAD_WATCH_MS = 60_000
+const LOAD_POLL_MS = 500
+
+/** The error Electron printed after `LOAD_ERROR`, when the log holds it. */
+export function loadError(text: string): string | undefined {
+  const lines = text.split(/\r?\n/)
+  const at = lines.findIndex((line) => line.includes(LOAD_ERROR))
+  if (at === -1) return undefined
+  return lines.slice(at + 1).find((line) => line.trim() !== '')?.trim() ?? 'unknown error'
+}
+
+/**
+ * An application whose main script throws shows Electron's error dialog and waits there: it would
+ * count as running, and the tester would read a stack trace. Its log says so first: the application
+ * is stopped and the error reported as a failure. Only the first minute is watched, from where the
+ * log stood at the launch: an error later on is the application's own business.
+ */
+function watchLoadError(entry: Running & { child: ChildProcess }, log: BranchLog): void {
+  let from = 0
+  try {
+    from = statSync(log.path).size
+  } catch {
+    /* not written yet */
+  }
+  let seen = ''
+  const started = Date.now()
+  const timer = setInterval(() => {
+    const live = [...running.values()].includes(entry)
+    if (!live || Date.now() - started > LOAD_WATCH_MS) return clearInterval(timer)
+    try {
+      const fd = openSync(log.path, 'r')
+      try {
+        const size = statSync(log.path).size
+        const buffer = Buffer.alloc(Math.max(0, size - from))
+        readSync(fd, buffer, 0, buffer.length, from)
+        from = size
+        seen += buffer.toString('utf-8')
+      } finally {
+        closeSync(fd)
+      }
+    } catch {
+      return
+    }
+    const error = loadError(seen)
+    if (!error) return
+    clearInterval(timer)
+    entry.failure = `The application failed to load: ${error}`
+    log.line(`[launch] ${entry.failure} — stopped instead of waiting on Electron's error dialog`)
+    killTree(entry.child)
+  }, LOAD_POLL_MS)
+  timer.unref()
 }
 
 /**
@@ -379,6 +621,22 @@ function toLogFile(log: BranchLog, spawnWith: (fd: number) => ChildProcess): Chi
 
 // ── Electron applications ─────────────────────────────────────────────────────
 
+/**
+ * The entry package.json names for Electron when nothing is there once built — as Electron reads
+ * it: the file, with `.js`, or a folder's index.js. Electron would only show a dialog and exit 1.
+ */
+export function missingMain(checkout: string): string | undefined {
+  let main: unknown
+  try {
+    main = (JSON.parse(readFileSync(join(checkout, 'package.json'), 'utf-8')) as { main?: unknown }).main
+  } catch {
+    return undefined
+  }
+  if (typeof main !== 'string' || !main) return undefined
+  const path = join(checkout, main)
+  return [path, `${path}.js`, join(path, 'index.js')].some((p) => existsSync(p)) ? undefined : main
+}
+
 /** Electron major the checkout expects, e.g. "42". */
 export function expectedElectronMajor(checkout: string): string | undefined {
   const path = join(checkout, 'package.json')
@@ -428,6 +686,7 @@ function launchElectron(
   data: string,
   overlay: OverlayOptions | undefined,
   link: AgentLinkInfo | undefined,
+  relaunches: string,
   ctx: RunContext,
   output: number
 ): ChildProcess {
@@ -441,7 +700,7 @@ function launchElectron(
     cwd: checkout,
     env: {
       ...buildEnv(ctx),
-      ...(overlay ? { TRYMYDEV_OVERLAY: JSON.stringify(overlay) } : {}),
+      ...(overlay ? { TRYMYDEV_OVERLAY: JSON.stringify(overlay), [RELAUNCH_FILE]: relaunches } : {}),
       ...(overlay && link ? { TRYMYDEV_AGENT: JSON.stringify(link) } : {})
     },
     detached: true,
@@ -475,9 +734,7 @@ const LOOPBACK = ['127.0.0.1', '::1'] as const
  * would bring up the firewall prompt.
  */
 async function isFree(port: number): Promise<boolean> {
-  for (const host of LOOPBACK) {
-    if (await answers(port, host)) return false
-  }
+  if (await answersAnywhere(port)) return false
   return new Promise((resolve) => {
     const server = createServer()
     server.once('error', () => resolve(false))
@@ -492,14 +749,23 @@ async function isFree(port: number): Promise<boolean> {
  */
 const SILENCE_MS = 5 * 60_000
 
+/** The longest line kept while waiting for its end. */
+const LINE_MAX = 8192
+
 /**
  * Frameworks announce their address in their own way, so we watch the output for
  * one — and, when the port is known, we also simply wait for it to answer. The
- * application stopping first, or a cancellation killing it, ends the wait.
+ * application stopping first, or a cancellation killing it, ends the wait. Its
+ * output stops being read once the wait is over: a server prints for hours.
  */
 async function waitForUrl(child: ChildProcess, port: number | undefined, log: BranchLog): Promise<string> {
   let settled = false
   let silence: NodeJS.Timeout | undefined
+  const listeners: Array<[NodeJS.ReadableStream | null, (chunk: Buffer) => void]> = []
+  const listen = (stream: NodeJS.ReadableStream | null, listener: (chunk: Buffer) => void): void => {
+    listeners.push([stream, listener])
+    stream?.on('data', listener)
+  }
   const quiet = new Promise<string>((_resolve, reject) => {
     const arm = (): void => {
       clearTimeout(silence)
@@ -509,33 +775,61 @@ async function waitForUrl(child: ChildProcess, port: number | undefined, log: Br
       )
     }
     arm()
-    child.stdout?.on('data', arm)
-    child.stderr?.on('data', arm)
+    listen(child.stdout, arm)
+    listen(child.stderr, arm)
   })
-  const fromOutput = new Promise<string>((resolve, reject) => {
-    const scan = (chunk: Buffer): void => {
+  const stopped = new Promise<never>((_resolve, reject) =>
+    child.once('close', (code) => reject(new Error(`The application stopped (code ${code}) before serving anything.`)))
+  )
+  stopped.catch(() => {})
+  const fromOutput = new Promise<string>((resolve) => {
+    const scanLine = (raw: string): void => {
+      // Vite colours its port (an escape code around `5173`): read as printed, the address was invalid.
+      const text = stripAnsi(raw)
       // Expo says where Expo Go finds its server; that address wins over a local one.
-      const expo = chunk.toString().match(/exp:\/\/[\w.-]+:\d+/)
+      const expo = text.match(/exp:\/\/[\w.-]+:\d+/)
       if (expo) return resolve(expo[0])
-      const match = chunk.toString().match(/https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0|\[::\])(:\d+)?\S*/)
+      // `[HPM] Proxy created: /api -> http://localhost:8080` names the backend, not what serves the page.
+      if (/proxy/i.test(text)) return
+      // Without a scheme when it says it listens: Radicale's `Listening on '127.0.0.1:5232'`.
+      const bare = text.match(/\b(?:listening|serving|running|started|bound)\b[^\r\n]{0,40}?[\s'"(@]((?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0|\[::\]):\d{2,5})(?![\d/])/i)
+      const match = text.match(/https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0|\[::\])(:\d+)?\S*/)?.[0] ?? (bare ? `http://${bare[1]}` : undefined)
       // A server listening on every address prints that address; it is reached on loopback.
-      if (match) resolve(match[0].replace(/[).,]+$/, '').replace('//0.0.0.0', '//127.0.0.1').replace('//[::]', '//[::1]'))
+      if (match) resolve(match.replace(/[).,'"]+$/, '').replace('//0.0.0.0', '//127.0.0.1').replace('//[::]', '//[::1]'))
     }
-    child.stdout?.on('data', scan)
-    child.stderr?.on('data', scan)
-    child.once('close', (code) =>
-      reject(new Error(`The application stopped (code ${code}) before serving anything.`))
-    )
+    // Whole lines only: an address split across two chunks (`localhost:51` | `73/`) gave the wrong port.
+    const reader = (): ((chunk: Buffer) => void) => {
+      let pending = ''
+      return (chunk) => {
+        const lines = (pending + chunk.toString()).split('\n')
+        pending = lines.pop()!.slice(-LINE_MAX)
+        for (const line of lines) scanLine(line)
+      }
+    }
+    listen(child.stdout, reader())
+    listen(child.stderr, reader())
   })
-  const candidates = port === undefined ? [fromOutput, quiet] : [fromOutput, quiet, pollPort(port, () => settled)]
+  const candidates = port === undefined ? [fromOutput, quiet, stopped] : [fromOutput, quiet, stopped, pollPort(port, () => settled)]
 
   try {
     const url = await Promise.race(candidates)
     log.line(`[launch] address detected: ${url}`)
+    // An address printed is not one served: Next prints its own, then stops on a project with no `app` or `pages`.
+    // Host then port, read by hand: webpack prints `localhost:9527&sockPath=…`, which `new URL` refuses.
+    const printed = Number(url.match(/^https?:\/\/(?:\[[^\]]*\]|[^/:[\]]+):(\d+)/)?.[1] ?? 0)
+    if (!printed) return url
+    // The port TryMyDev chose is polled too: a printed address that never answers no longer waits forever.
+    const known = port !== undefined && port !== printed ? [pollPort(port, () => settled)] : []
+    const served = await Promise.race([pollPort(printed, () => settled), ...known, quiet, stopped])
+    if (port !== undefined && port !== printed && served.endsWith(`:${port}`)) {
+      log.line(`[launch] served on ${served}, not on the address printed`)
+      return served
+    }
     return url
   } finally {
     settled = true
     clearTimeout(silence)
+    for (const [stream, listener] of listeners) stream?.off('data', listener)
   }
 }
 
@@ -546,6 +840,13 @@ async function pollPort(port: number, done: () => boolean): Promise<string> {
     await new Promise((r) => setTimeout(r, 500))
   }
   return ''
+}
+
+async function answersAnywhere(port: number): Promise<boolean> {
+  for (const host of LOOPBACK) {
+    if (await answers(port, host)) return true
+  }
+  return false
 }
 
 function answers(port: number, host: string): Promise<boolean> {
@@ -588,7 +889,7 @@ function openWindow(
   void window.loadURL(url)
   if (!overlay) return { window }
   const journal = new Journal()
-  const recording = watchContents(window.webContents, journal)
+  const recording = watchContents(window.webContents, journal, true)
   attachOverlay(window, overlay, journal, recording)
   if (!agent) return { window }
   const target = new AgentTarget(overlay, journal)

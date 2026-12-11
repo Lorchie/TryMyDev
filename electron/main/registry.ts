@@ -1,7 +1,7 @@
 import { copyFileSync, existsSync, readFileSync, renameSync } from 'fs'
 import { rename } from 'fs/promises'
 import { hashString, writeJson } from './fsx'
-import { branchDir, registryBackupPath, registryPath } from './paths'
+import { branchDir, checkoutDir, registryBackupPath, registryPath } from './paths'
 import { branchKey, codeSource, pathIdentity, sameSource, sourceLabel } from './source-url'
 import type { App, Branch, Manifest, Source } from './types'
 
@@ -147,6 +147,19 @@ export function addLocalApp(path: string, name: string, manifest?: Manifest): Ap
 }
 
 /** The tester's folder for `id`, or back to the detected or default one without `path`. */
+/** The manifest set for an application, by its developer or edited by the tester; undefined goes back to the others. */
+/** The tester's manifest, or an agent's proposal (`by`): a tester's edit takes it over. */
+export function setManifest(appId: string, manifest: Manifest | undefined, by?: 'agent'): void {
+  const file = read()
+  const app = file.apps.find((a) => a.id === appId)
+  if (!app) throw new Error(`Unknown application: ${appId}`)
+  if (manifest) app.manifest = manifest
+  else delete app.manifest
+  if (manifest && by) app.manifestBy = by
+  else delete app.manifestBy
+  write(file)
+}
+
 export function setFolder(appId: string, id: string, path: string | undefined): void {
   const file = read()
   const app = file.apps.find((a) => a.id === appId)
@@ -162,20 +175,33 @@ export function setFolder(appId: string, id: string, path: string | undefined): 
 /**
  * A manifest runs without asking only on code from a repository it was approved for:
  * approving Modly once must not let a stranger's fork of it run unseen, even with the
- * very same commands. Branches and new commits of that repository need no new approval.
+ * very same commands. Branches and new commits of that repository need no new approval —
+ * unless `install`, the digest of someone else's install files, differs from the approved one:
+ * a fork approved for its `npm install` must not add a postinstall script the next commit.
  */
-export function isApproved(app: App, manifestHash: string, src: Source): boolean {
+export function isApproved(app: App, manifestHash: string, src: Source, install?: string): boolean {
   const source = codeSource(src)
-  if (app.approvals?.some((a) => a.hash === manifestHash && a.source === source)) return true
+  if (app.approvals?.some((a) => a.hash === manifestHash && a.source === source && (install === undefined || a.install === install))) {
+    return true
+  }
   // Earlier versions recorded bare hashes, given for the upstream repository.
-  return (app.approvedHashes?.includes(manifestHash) ?? false) && source === app.repo?.toLowerCase()
+  return install === undefined && (app.approvedHashes?.includes(manifestHash) ?? false) && source === app.repo?.toLowerCase()
 }
 
-export function approveApp(appId: string, manifestHash: string, src: Source, commands?: string[]): void {
+/** Whether this manifest was approved for this code with other install files. */
+export function installChanged(app: App, manifestHash: string, src: Source, install: string): boolean {
+  const source = codeSource(src)
+  return app.approvals?.some((a) => a.hash === manifestHash && a.source === source && a.install !== install) ?? false
+}
+
+export function approveApp(appId: string, manifestHash: string, src: Source, commands?: string[], install?: string): void {
   const file = read()
   const app = file.apps.find((a) => a.id === appId)
-  if (!app || isApproved(app, manifestHash, src)) return
-  app.approvals = [...(app.approvals ?? []), { hash: manifestHash, source: codeSource(src), ...(commands ? { commands } : {}) }]
+  if (!app || isApproved(app, manifestHash, src, install)) return
+  const source = codeSource(src)
+  // The same manifest approved again for new install files replaces the older approval.
+  const others = install === undefined ? (app.approvals ?? []) : (app.approvals ?? []).filter((a) => a.hash !== manifestHash || a.source !== source)
+  app.approvals = [...others, { hash: manifestHash, source, ...(commands ? { commands } : {}), ...(install ? { install } : {}) }]
   write(file)
 }
 
@@ -226,6 +252,9 @@ export async function migrateKeys(
     const from = branchDir(branch.appId, branch.key)
     try {
       if (existsSync(from)) await rename(from, branchDir(branch.appId, key))
+      // The sources may stay behind (another volume, a file held): downloaded again, never lost.
+      const sources = checkoutDir(branch.appId, branch.key)
+      if (existsSync(sources)) await rename(sources, checkoutDir(branch.appId, key)).catch(() => undefined)
       branch.key = key
       moved++
     } catch (err) {

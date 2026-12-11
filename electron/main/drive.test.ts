@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { AgentRequest } from '../overlay/agent'
-import { Driver, parseKey, renderTree, SNAPSHOT_CHARS, type AXNode } from './drive'
+import { Driver, parseKey, pickOption, renderTree, SNAPSHOT_CHARS, type AXNode } from './drive'
 import type { Channel } from './link'
 
 const node = (nodeId: string, role: string, name: string, childIds: string[] = [], extra: Partial<AXNode> = {}): AXNode => ({
@@ -69,6 +69,28 @@ describe('renderTree', () => {
   })
 })
 
+describe('pickOption', () => {
+  // A <select>: a combobox holding a popup that holds the options, the second one selected.
+  const LIST: AXNode[] = [
+    node('1', 'RootWebArea', '', ['2']),
+    node('2', 'combobox', 'Format', ['3'], { backendDOMNodeId: 20 }),
+    node('3', 'MenuListPopup', '', ['4', '5', '6']),
+    node('4', 'MenuListOption', 'OBJ'),
+    node('5', 'MenuListOption', 'GLB (binary)', [], { properties: [{ name: 'selected', value: { value: true } }] }),
+    node('6', 'MenuListOption', 'STL')
+  ]
+
+  it('finds the option by its name, whole or in part, and the one selected', () => {
+    assert.deepEqual(pickOption(LIST, 20, 'stl'), { options: ['OBJ', 'GLB (binary)', 'STL'], current: 1, index: 2 })
+    assert.equal(pickOption(LIST, 20, 'glb').index, 1)
+  })
+
+  it('names the options when none matches, and says what to do with a list that holds none', () => {
+    assert.throws(() => pickOption(LIST, 20, 'FBX'), /No option "FBX"\. Options: "OBJ", "GLB \(binary\)", "STL"/)
+    assert.throws(() => pickOption([node('1', 'combobox', 'Menu', [], { backendDOMNodeId: 9 })], 9, 'x'), /click it to open it/)
+  })
+})
+
 describe('parseKey', () => {
   it('reads keys and shortcuts', () => {
     assert.deepEqual(parseKey('Enter'), { key: 'Enter', code: 'Enter', keyCode: 13, text: '\r', modifiers: 0 })
@@ -101,6 +123,9 @@ function fakeApp(): { channel: Channel; sent: Array<{ method: string; params?: R
       }
       if (request.method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 1000, clientHeight: 800 } } as T
       if (request.method === 'Page.captureScreenshot') return { data: 'UE5H' } as T
+      if (request.method === 'Page.getNavigationHistory') return { currentIndex: 1, entries: [{ id: 10 }, { id: 11 }] } as T
+      if (request.method === 'DOM.getDocument') return { root: { nodeId: 1 } } as T
+      if (request.method === 'DOM.querySelectorAll') return { nodeIds: [5] } as T
       return {} as T
     }
   }
@@ -170,6 +195,30 @@ describe('Driver', () => {
     const driver = new Driver(fakeApp().channel)
     assert.equal(await driver.waitFor('saved 2 MINUTES', 5), true)
     assert.equal(await driver.waitFor('Generation failed', 0.6), false)
+  })
+
+  it('moves the pointer over an element without clicking it', async () => {
+    const { channel, sent } = fakeApp()
+    const driver = new Driver(channel)
+    await driver.snapshot()
+    await driver.hover('e3')
+    assert.deepEqual(inputs(sent), [{ method: 'Input.dispatchMouseEvent', type: 'mouseMoved', x: 140, y: 40 }])
+  })
+
+  it('goes back to a page already visited, and refuses to go further than the history', async () => {
+    const { channel, sent } = fakeApp()
+    const driver = new Driver(channel)
+    await driver.navigate('back')
+    assert.deepEqual(sent.at(-1), { method: 'Page.navigateToHistoryEntry', params: { entryId: 10 } })
+    await assert.rejects(driver.navigate('forward'), /no page to go forward to/)
+    await driver.navigate('reload')
+    assert.equal(sent.at(-1)?.method, 'Page.reload')
+  })
+
+  it("gives files to the page's only file field", async () => {
+    const { channel, sent } = fakeApp()
+    await new Driver(channel).upload(['/in/chair.png'], undefined)
+    assert.deepEqual(sent.at(-1), { method: 'DOM.setFileInputFiles', params: { files: ['/in/chair.png'], nodeId: 5 } })
   })
 
   it('refuses a window that is not open', async () => {

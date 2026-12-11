@@ -2,7 +2,9 @@
 export const PRODUCT = {
   name: 'TryMyDev',
   /** File a project may commit at its root to describe how it runs. */
-  manifestFile: 'trymydev.json'
+  manifestFile: 'trymydev.json',
+  /** Its JSON Schema, for editors: `trymydev.schema.json` at the repository's root. */
+  manifestSchema: 'https://raw.githubusercontent.com/Lorchie/TryMyDev/main/trymydev.schema.json'
 } as const
 
 // ─── Manifest ─────────────────────────────────────────────────────────────────
@@ -29,16 +31,21 @@ export interface Step {
   when?: Condition
 }
 
+/** Where an application starts, relative to the checkout: an application in `desktop-app/` (Responsively). */
+interface StartsIn {
+  cwd?: string
+}
+
 export type StartSpec =
   /** An Electron app: launched on a compatible Electron with its own user-data dir. */
-  | { mode: 'electron' }
+  | ({ mode: 'electron' } & StartsIn)
   /**
    * A server: started, then its address is opened. `{port}` in `run` or `url` becomes
    * a free port, searched from `port`; without it, `port` is where the server is awaited.
    */
-  | { mode: 'web'; run: string; port?: number; url?: string }
+  | ({ mode: 'web'; run: string; port?: number; url?: string } & StartsIn)
   /** Anything else: started and left running, no window of our own. */
-  | { mode: 'command'; run: string }
+  | ({ mode: 'command'; run: string } & StartsIn)
   /**
    * An Android application: its APK installed on a phone plugged in with USB debugging, else
    * on an emulator, then opened. A phone's screen is mirrored on the computer.
@@ -60,6 +67,12 @@ export type StartSpec =
 
 /** One of several starts: the first whose condition matches the machine is used. */
 export type ConditionalStart = StartSpec & { when?: Condition }
+
+/** Another way to build and start, tried in order when the one before fails to build or to start. */
+export interface Fallback {
+  build?: Step[]
+  start: StartSpec
+}
 
 /** A directory shared by every branch of the app instead of being duplicated. */
 export interface ShareSpec {
@@ -123,6 +136,7 @@ export interface Manifest {
   install?: Step[]
   build?: Step[]
   start: StartSpec | ConditionalStart[]
+  fallbacks?: Fallback[]
   share?: ShareSpec[]
   isolate?: IsolateSpec[]
   seed?: SeedSpec[]
@@ -131,7 +145,7 @@ export interface Manifest {
   /** Files whose hash decides when a cached environment must be rebuilt. */
   cacheKeys?: { node?: string[]; python?: string[] }
   /** Set by the loader, never written by hand. */
-  source?: 'repository' | 'provided' | 'detected' | 'builtin'
+  source?: 'repository' | 'provided' | 'proposed' | 'detected' | 'builtin'
 }
 
 // ─── Registry ─────────────────────────────────────────────────────────────────
@@ -143,6 +157,8 @@ export interface Approved {
   source: string
   /** The commands shown then, to point at what changed when the manifest does. */
   commands?: string[]
+  /** For someone else's code: the digest of its install files then. Changed, it is asked again. */
+  install?: string
 }
 
 export interface App {
@@ -152,6 +168,8 @@ export interface App {
   repo?: string
   /** Manifest handed over by the developer, if any. The repository wins over it. */
   manifest?: Manifest
+  /** `manifest` was proposed by an agent through MCP, not written by the tester. */
+  manifestBy?: 'agent'
   approvals?: Approved[]
   /** Approvals recorded by earlier versions: bare hashes, valid for the upstream only. */
   approvedHashes?: string[]
@@ -196,6 +214,8 @@ export interface BranchState {
   builtSha?: string
   /** Hash of the manifest used for the last successful build. */
   manifestHash?: string
+  /** The way that last started: 0 the manifest's own build and start, then its fallbacks. */
+  way?: number
   nodeKey?: string
   pythonKey?: string
   electronMajor?: string
@@ -230,6 +250,10 @@ export type JobStep =
 /** What the tester sees of a start: each JobStep belongs to one of these. */
 export const PHASES = ['Download', 'Install', 'Build', 'Start'] as const
 
+/** A failure's title. A project TryMyDev cannot read was downloaded fine: nothing could install. */
+export const failureTitle = (step: string, phase: number): string =>
+  step === 'manifest' ? 'Could not read the project' : `${PHASES[phase] ?? PHASES[PHASES.length - 1]} failed`
+
 export interface JobEvent {
   key: string
   step: JobStep
@@ -256,6 +280,12 @@ export interface JobError {
   logPath: string
   /** What the tester can do about it, for failures seen before. */
   hint?: string
+  /** The failure in one sentence a tester reads: what failed, and who can fix it. */
+  summary?: string
+  /** Nothing to do on this computer: the report goes to the developer. */
+  forDeveloper?: boolean
+  /** A compiler TryMyDev can install for the tester ("Install build tools", "Install Rust"). */
+  fix?: 'build-tools' | 'rust' | 'long-paths'
 }
 
 /** Shown before a manifest runs for the first time, so nothing executes unseen. */
@@ -273,6 +303,8 @@ export interface Approval {
   manifestHash: string
   source: Manifest['source']
   commands: string[]
+  /** Where the fallbacks begin in `commands`, tried only when what comes before fails. */
+  fallbackFrom?: number
   /** Links, per-branch redirections and environment variables the manifest sets up. */
   settings: string[]
   downloads: string[]
@@ -282,6 +314,48 @@ export interface Approval {
   changed?: number[]
   /** For code from elsewhere than the official repository: what it changes in what runs at install. */
   install?: InstallReview
+  /** Digest of those install files, recorded with the approval. */
+  installDigest?: string
+  /** The manifest was approved for this code, but its install files changed since. */
+  installChanged?: boolean
+  /** What the lockfiles install, checked against osv.dev before anything runs. */
+  dependencies?: DependencyScan
+  /** What the approved commands run, read for what malware does: warnings, never a verdict. */
+  suspicious?: SuspiciousCode[]
+}
+
+/** A line of the project's own install code matching one of `install-scan.ts`'s rules. */
+export interface SuspiciousCode {
+  rule: string
+  /** Relative to the checkout. */
+  file: string
+  line: number
+  excerpt: string
+}
+
+/** A package osv.dev knows something about, as one of the project's files names it. */
+export interface KnownPackage {
+  /** `MAL-…` for a package OpenSSF lists as malicious. */
+  id: string
+  ecosystem: string
+  name: string
+  version: string
+  summary?: string
+  /** The lockfile naming it, relative to the checkout. */
+  file: string
+}
+
+/**
+ * Known malicious packages are an attack and are shown one by one; known vulnerabilities are not, and an
+ * old lockfile has many: they are counted. Nothing found is never "safe": new malware is in no list.
+ */
+export interface DependencyScan {
+  malicious: KnownPackage[]
+  vulnerable: number
+  /** No lockfile OSV-Scanner reads: nothing was checked. */
+  nothing?: boolean
+  /** Why no check was made — never taken for nothing found. */
+  unavailable?: string
 }
 
 /** One install file a branch changes, against the official project's default branch. */

@@ -1,9 +1,10 @@
 import { mkdirSync, readdirSync, unlinkSync } from 'fs'
-import { appendFile, open } from 'fs/promises'
+import { appendFile, open, readdir, stat } from 'fs/promises'
 import { join } from 'path'
 import { logsDir } from './paths'
 
 const TAIL_LINES = 200
+const ERROR_LINES = 50
 const KEEP_LOGS = 20
 /** How much of the end of the file is read back for an error report. */
 const FILE_TAIL_BYTES = 64 * 1024
@@ -14,6 +15,14 @@ export function stripAnsi(text: string): string {
   return text.replace(ANSI, '')
 }
 
+/** The newest log of a branch: the one its running application writes into. */
+export async function latestLog(appId: string, key: string): Promise<string | undefined> {
+  const dir = logsDir(appId, key)
+  const names = (await readdir(dir).catch(() => [] as string[])).filter((name) => name.endsWith('.log')).sort()
+  const last = names[names.length - 1]
+  return last ? join(dir, last) : undefined
+}
+
 /**
  * One log file per run of one branch. The tail is kept in memory so an error
  * pop-up can show what happened without the user opening anything, and it is
@@ -22,8 +31,11 @@ export function stripAnsi(text: string): string {
 export class BranchLog {
   private readonly file: string
   private readonly tail: string[] = []
+  /** The last error lines, wherever they fell: a compiler's real error may come thousands of warnings before the end. */
+  private readonly errors: string[] = []
   private readonly pending: string[] = []
   private flushing = false
+  private count = 0
   private sink: ((line: string) => void) | null = null
 
   constructor(appId: string, key: string) {
@@ -49,15 +61,62 @@ export class BranchLog {
 
   line(text: string): void {
     const clean = stripAnsi(text)
+    this.count++
     this.tail.push(clean)
     if (this.tail.length > TAIL_LINES) this.tail.shift()
+    if (/\berror\b/i.test(clean) && !/\bwarning\b/i.test(clean)) {
+      this.errors.push(clean.slice(0, 2_000))
+      if (this.errors.length > ERROR_LINES) this.errors.shift()
+    }
     this.pending.push(`[${new Date().toISOString()}] ${clean}\n`)
     if (!this.flushing) void this.flush()
     this.sink?.(clean)
   }
 
+  /** How many lines were written so far: a mark for `linesSince`. */
+  get lineCount(): number {
+    return this.count
+  }
+
+  /** The lines written since a mark, as far as the tail still holds them. */
+  linesSince(mark: number): string[] {
+    const n = Math.min(this.count - mark, this.tail.length)
+    return n > 0 ? this.tail.slice(-n) : []
+  }
+
+  getErrors(): string {
+    return this.errors.join('\n')
+  }
+
   getTail(lines = 40): string {
     return this.tail.slice(-lines).join('\n')
+  }
+
+  /** The file's size now: a mark for `fileLinesSince`. Electron and command starts write into the file, not through `line`. */
+  async fileMark(): Promise<number> {
+    return (await stat(this.file).catch(() => undefined))?.size ?? 0
+  }
+
+  /** The file's lines since a mark (its last 64 KB at most), without TryMyDev's timestamps. */
+  async fileLinesSince(mark: number): Promise<string[]> {
+    try {
+      const handle = await open(this.file, 'r')
+      try {
+        const { size } = await handle.stat()
+        const from = Math.max(mark, size - FILE_TAIL_BYTES)
+        if (size <= from) return []
+        const buffer = Buffer.alloc(size - from)
+        await handle.read(buffer, 0, buffer.length, from)
+        return stripAnsi(buffer.toString('utf-8'))
+          .split(/\r?\n/)
+          .map((l) => l.replace(/^\[\d{4}-\d\d-\d\dT[\d:.]+Z\] /, ''))
+          .filter((l) => l.trim() !== '')
+      } finally {
+        await handle.close()
+      }
+    } catch {
+      return []
+    }
   }
 
   /** End of the file itself — where a detached application writes directly. */
@@ -104,4 +163,18 @@ export class BranchLog {
       /* nothing to prune */
     }
   }
+}
+
+/** An exception or error line a program printed: Python's last traceback line, Node's `Error: …`. */
+const CAUSE = /^\s*(?:[A-Za-z_][\w.]{0,80}(?:Error|Exception)|Error|error|fatal|FATAL)\b(?: \[[\w-]{1,40}\])?:\s*\S/
+/** TryMyDev's own lines start with their step: `[launch] …`. */
+const OWN_LINE = /^\[[\w-]+\] /
+
+/** The last error a program printed among these lines, TryMyDev's own left out: what a failed way died of. */
+export function causeOf(lines: string[]): string | undefined {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].slice(0, 1_000)
+    if (!OWN_LINE.test(line) && CAUSE.test(line)) return line.trim().slice(0, 300)
+  }
+  return undefined
 }

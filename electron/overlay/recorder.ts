@@ -194,6 +194,9 @@ export function recorder(win: RecorderWindow): void {
       if (event.getModifierState && event.getModifierState('AltGraph')) return
       const target = elementOf(event.target)
       if (isPassword(target)) return
+      // Option on a Mac (Alt elsewhere) types @, € or [ on many layouts, with no AltGraph: typing.
+      const printable = [...key].length === 1 || key === 'Dead'
+      if (event.altKey && printable && !event.ctrlKey && !event.metaKey) return
       const modified = !!(event.ctrlKey || event.metaKey || event.altKey)
       if (!modified && !ACTING.includes(key)) return
       if (!modified && key === 'Enter' && target && (target.tagName === 'TEXTAREA' || target.isContentEditable)) return

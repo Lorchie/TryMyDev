@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { after, afterEach, before, describe, it } from 'node:test'
-import { downloadArtifact, downloadTarball, headSha, rateLimit, resolveSource } from './github'
+import { downloadArtifact, downloadTarball, fetchPull, headSha, rateLimit, resolveSource, submoduleCommits, tokenRejected } from './github'
 import { setGithubToken } from './settings'
 import { cleanup, useUserData } from './testing'
 
@@ -38,7 +38,7 @@ describe('headSha', () => {
   it('asks for the sha of an encoded ref, anonymously, and remembers its etag', async () => {
     mockFetch(() => new Response(`${SHA}\n`, { status: 200, headers: { etag: '"v1"' } }))
     assert.equal(await headSha(src), SHA)
-    assert.match(calls[0].url, /\/repos\/o\/r\/commits\/feat%2Fx$/)
+    assert.match(calls[0].url, /\/repos\/o\/r\/commits\/refs\/heads\/feat%2Fx$/)
     assert.equal(calls[0].headers.Accept, 'application/vnd.github.sha')
     assert.equal(calls[0].headers.Authorization, undefined)
   })
@@ -58,7 +58,17 @@ describe('headSha', () => {
 
   it('explains a missing branch, with a single request', async () => {
     mockFetch(() => new Response('{}', { status: 404, statusText: 'Not Found' }))
-    await assert.rejects(headSha({ ...src, ref: 'deleted' }), /Not found on GitHub[\s\S]*branch still exists/)
+    await assert.rejects(headSha({ ...src, ref: 'deleted' }), /Cannot find o\/r on GitHub[\s\S]*branch still exists[\s\S]*add a GitHub token in Settings/)
+    assert.equal(calls.length, 1)
+  })
+
+  it('reads a branch of that very repository, never a commit its fork network shares', async () => {
+    mockFetch(() => new Response('{"message":"No commit found for SHA: refs/heads/x"}', { status: 422, statusText: 'Unprocessable Entity' }))
+    await assert.rejects(headSha({ ...src, ref: SHA.slice(0, 7) }), /No branch "a1b2c3d" in o\/r on GitHub\. A commit is not accepted: give a branch name, or the pull request/)
+    assert.ok(calls[0].url.endsWith('/repos/o/r/commits/refs/heads/a1b2c3d'), calls[0].url)
+    for (const ref of [SHA, 'refs/pull/7/head']) {
+      await assert.rejects(headSha({ ...src, ref }), /Not a branch of o\/r[\s\S]*A commit is not accepted/)
+    }
     assert.equal(calls.length, 1)
   })
 
@@ -79,7 +89,7 @@ describe('headSha', () => {
     )
     await assert.rejects(
       headSha({ ...src, ref: 'limited' }),
-      /rate limit reached[\s\S]*Try again in 10 minute[\s\S]*token in Settings/
+      /request limit is reached \(60 an hour without a token\)[\s\S]*Try again in 10 minute[\s\S]*token in Settings/
     )
   })
 })
@@ -110,9 +120,74 @@ describe('with a token in Settings', () => {
     assert.equal(calls[0].headers.Authorization, 'Bearer github_pat_test')
   })
 
-  it('explains a token GitHub no longer accepts', async () => {
-    mockFetch(() => new Response('{}', { status: 401, statusText: 'Unauthorized' }))
-    await assert.rejects(headSha({ kind: 'github' as const, owner: 'o', repo: 'private', ref: 'x' }), /rejected the token saved in Settings/)
+  it('reads a public repository anonymously once GitHub rejects the token, and says so for a private one', async () => {
+    const unauthorized = (headers: Record<string, string>): Response | undefined =>
+      headers.Authorization ? new Response('{}', { status: 401, statusText: 'Unauthorized' }) : undefined
+    mockFetch((_url, headers) => unauthorized(headers) ?? new Response(SHA))
+    assert.equal(await headSha({ kind: 'github' as const, owner: 'o', repo: 'public', ref: 'main' }), SHA)
+    assert.deepEqual(calls.map((c) => c.headers.Authorization), ['Bearer github_pat_test', undefined])
+    assert.equal(tokenRejected(), true)
+
+    mockFetch((_url, headers) => unauthorized(headers) ?? new Response('{}', { status: 404, statusText: 'Not Found' }))
+    await assert.rejects(headSha({ kind: 'github' as const, owner: 'o', repo: 'private', ref: 'x' }), /no longer works \(expired or revoked\)[\s\S]*public repositories only[\s\S]*a working token is needed/)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].headers.Authorization, undefined)
+
+    mockFetch(() => json({ resources: { core: { limit: 5000 } } }))
+    await rateLimit('github_pat_test')
+    assert.equal(tokenRejected(), false)
+  })
+
+  it('reads a repository anonymously when an organisation refuses the token, and keeps it for the others', async () => {
+    const sso = (url: string, headers: Record<string, string>): Response | undefined =>
+      url.includes('/repos/org/') && headers.Authorization
+        ? json({ message: 'Resource protected by organization SAML enforcement.' }, 403)
+        : undefined
+    mockFetch((url, headers) => sso(url, headers) ?? new Response(SHA))
+    assert.equal(await headSha({ kind: 'github' as const, owner: 'org', repo: 'public', ref: 'main' }), SHA)
+    assert.deepEqual(calls.map((c) => c.headers.Authorization), ['Bearer github_pat_test', undefined])
+    assert.equal(tokenRejected(), false)
+
+    mockFetch((url, headers) => sso(url, headers) ?? new Response(Buffer.alloc(8)))
+    await downloadTarball({ kind: 'github' as const, owner: 'org', repo: 'public', ref: 'main' }, SHA, join(data, 'o.tar.gz'), () => undefined)
+    await downloadTarball({ kind: 'github' as const, owner: 'o', repo: 'mine', ref: 'main' }, SHA, join(data, 'm.tar.gz'), () => undefined)
+    assert.deepEqual(calls.map((c) => c.headers.Authorization), [undefined, 'Bearer github_pat_test'])
+
+    mockFetch((url, headers) => sso(url, headers) ?? new Response('{}', { status: 404, statusText: 'Not Found' }))
+    await assert.rejects(
+      headSha({ kind: 'github' as const, owner: 'org', repo: 'secret', ref: 'main' }),
+      /refused the token saved in Settings for org\/secret: "Resource protected by organization SAML enforcement\."[\s\S]*single sign-on/
+    )
+    assert.equal(calls.length, 2)
+  })
+
+  it('names the permission a token lacks, and keeps using it for the rest of that repository', async () => {
+    const noPulls = (url: string, headers: Record<string, string>): Response | undefined =>
+      url.includes('/pulls/') && headers.Authorization
+        ? new Response(JSON.stringify({ message: 'Resource not accessible by personal access token' }), {
+            status: 403,
+            headers: { 'x-accepted-github-permissions': 'pull_requests=read' }
+          })
+        : undefined
+    mockFetch((url, headers) => noPulls(url, headers) ?? new Response('{}', { status: 404, statusText: 'Not Found' }))
+    await assert.rejects(
+      fetchPull('team/secret', 4),
+      /cannot read pull requests of team\/secret: it lacks the "Pull requests: Read-only" permission/
+    )
+    assert.deepEqual(calls.map((c) => c.headers.Authorization), ['Bearer github_pat_test', undefined])
+
+    mockFetch(() => new Response(SHA))
+    await headSha({ kind: 'github' as const, owner: 'team', repo: 'secret', ref: 'main' })
+    assert.equal(calls[0].headers.Authorization, 'Bearer github_pat_test')
+  })
+
+  it('says a private repository must be readable by the token', async () => {
+    mockFetch(() => new Response('{}', { status: 404, statusText: 'Not Found' }))
+    await assert.rejects(
+      headSha({ kind: 'github' as const, owner: 'o', repo: 'gone', ref: 'main' }),
+      /Cannot find o\/gone on GitHub[\s\S]*token saved in Settings must be allowed to read it/
+    )
+    assert.equal(calls.length, 1)
   })
 })
 
@@ -125,7 +200,7 @@ describe('rateLimit', () => {
 
   it('refuses a token GitHub rejects', async () => {
     mockFetch(() => new Response('{}', { status: 401 }))
-    await assert.rejects(rateLimit('bad'), /rejected this token/)
+    await assert.rejects(rateLimit('bad'), /does not accept this token/)
   })
 })
 
@@ -148,18 +223,52 @@ describe('resolveSource', () => {
     })
   })
 
-  it('resolves a pull request to the branch of its fork, under the repository it targets', async () => {
+  it('refuses a commit or a ref outside the branches, before asking GitHub', async () => {
+    mockFetch(() => json({ full_name: 'o/r', default_branch: 'main' }))
+    for (const ref of [SHA, SHA.toUpperCase(), 'refs/pull/7/head', 'refs/heads/main', 'main~1', 'main^', 'a..b', '-x']) {
+      await assert.rejects(resolveSource({ kind: 'github' as const, owner: 'o', repo: 'r', ref }), /give a branch name, or the pull request/, ref)
+    }
+    assert.equal(calls.length, 0)
+  })
+
+  it('resolves a pull request to the branch of its fork, under the repository it targets, with its text', async () => {
     mockFetch(() =>
       json({
+        html_url: 'https://github.com/lightningpixel/modly/pull/7',
+        title: 'Fix export',
+        body: '- [ ] Export a mesh',
+        user: { login: 'someone' },
         head: { ref: 'fix', repo: { name: 'modly', owner: { login: 'someone' } } },
         base: { repo: { full_name: 'lightningpixel/modly' } }
       })
     )
     assert.deepEqual(await resolveSource({ kind: 'github' as const, owner: 'lightningpixel', repo: 'modly', pr: 7 }), {
       source: { kind: 'github' as const, owner: 'someone', repo: 'modly', ref: 'fix', pr: 7 },
-      upstream: 'lightningpixel/modly'
+      upstream: 'lightningpixel/modly',
+      pull: {
+        number: 7,
+        url: 'https://github.com/lightningpixel/modly/pull/7',
+        title: 'Fix export',
+        author: 'someone',
+        body: '- [ ] Export a mesh'
+      }
     })
+    assert.equal(calls.length, 1, 'the text comes with the call that resolves the branch')
     assert.match(calls[0].url, /\/repos\/lightningpixel\/modly\/pulls\/7$/)
+  })
+
+  it('reads a pull request with no description as an empty one', async () => {
+    const pull = await (async () => {
+      mockFetch(() => json({ body: null, head: { ref: 'fix', repo: { name: 'r', owner: { login: 'o' } } } }))
+      return (await resolveSource({ kind: 'github' as const, owner: 'o', repo: 'r', pr: 3 })).pull
+    })()
+    assert.deepEqual(pull, { number: 3, url: 'https://github.com/o/r/pull/3', title: 'Pull request #3', body: '' })
+  })
+
+  it('reads a pull request again on request', async () => {
+    mockFetch(() => json({ title: 'New title', body: 'text', html_url: 'https://github.com/o/r/pull/5' }))
+    assert.deepEqual(await fetchPull('o/r', 5), { number: 5, url: 'https://github.com/o/r/pull/5', title: 'New title', body: 'text' })
+    assert.match(calls[0].url, /\/repos\/o\/r\/pulls\/5$/)
   })
 
   it('explains a pull request whose fork is gone', async () => {
@@ -196,5 +305,32 @@ describe('downloadTarball', () => {
       downloadTarball({ kind: 'github' as const, owner: 'o', repo: 'r', ref: 'main' }, SHA, join(data, 'x.tar.gz'), () => undefined),
       /Could not download the sources \(HTTP 404\)/
     )
+  })
+})
+
+describe('submoduleCommits', () => {
+  const src = { kind: 'github' as const, owner: 'o', repo: 'r', ref: 'main' }
+  const SUB = 'f'.repeat(40)
+
+  it("reads each submodule's commit at that sha, and leaves out what is not one", async () => {
+    mockFetch((url) => {
+      if (url.includes('/contents/mailsync?')) return json({ type: 'submodule', sha: SUB })
+      if (url.includes('/contents/libs/a%20b?')) return json({ type: 'dir', sha: SUB })
+      if (url.includes('/contents/bad?')) return json({ type: 'submodule', sha: 'not a sha' })
+      return json({ message: 'Not Found' }, 404)
+    })
+    assert.deepEqual(await submoduleCommits(src, SHA, ['mailsync', 'libs/a b', 'bad', 'gone']), { mailsync: SUB })
+    assert.equal(calls[0].url, `https://api.github.com/repos/o/r/contents/mailsync?ref=${SHA}`)
+    assert.equal(calls.length, 4)
+  })
+
+  it('stops asking once the hourly limit is reached, and never throws', async () => {
+    mockFetch(() => new Response('{}', { status: 403, headers: { 'x-ratelimit-remaining': '0' } }))
+    assert.deepEqual(await submoduleCommits(src, SHA, ['a', 'b', 'c']), {})
+    assert.equal(calls.length, 1)
+    mockFetch(() => {
+      throw new Error('offline')
+    })
+    assert.deepEqual(await submoduleCommits(src, SHA, ['a']), {})
   })
 })

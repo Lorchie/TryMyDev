@@ -1,8 +1,10 @@
 import { downloadTarball, headSha, resolveSource } from './github'
+import { rememberPull, type PullText } from '../overlay/pull'
+import { pullPath } from './paths'
 import { archiveLocal, localHead, peekLocal, resolveLocal, type LocalHead } from './local-git'
 import * as registry from './registry'
 import { parseInput } from './source-url'
-import type { App, Manifest, Source } from './types'
+import type { App, Branch, Manifest, Source } from './types'
 
 /** Where sources come from: the only place that tells GitHub and a local clone apart. */
 
@@ -12,13 +14,21 @@ export interface ResolvedInput {
   upstream?: string
   /** The application's name when it has no repository: the clone's folder. */
   name: string
+  pull?: PullText
 }
 
 export async function resolveInput(raw: string): Promise<ResolvedInput> {
   const parsed = parseInput(raw)
   if (parsed.kind === 'local') return resolveLocal(parsed)
-  const { source, upstream } = await resolveSource(parsed)
-  return { source, upstream, name: source.repo }
+  const { source, upstream, pull } = await resolveSource(parsed)
+  return { source, upstream, name: source.repo, ...(pull ? { pull } : {}) }
+}
+
+/** The branch a resolved input stands for, in `appId` — its pull request's text kept beside it. */
+export function addResolved(appId: string, resolved: ResolvedInput): Branch {
+  const branch = registry.addBranch(appId, resolved.source)
+  if (resolved.pull) rememberPull(pullPath(branch.appId, branch.key), resolved.pull)
+  return branch
 }
 
 /** The application a source lands in: its upstream's, or one of its own for a clone with no GitHub remote. */

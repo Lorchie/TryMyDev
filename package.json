@@ -1,6 +1,6 @@
 {
   "name": "trymydev",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Run any GitHub branch, fork or pull request of any project — hand it to your testers",
   "main": "./out/main/index.js",
   "author": "TryMyDev",
@@ -10,8 +10,8 @@
     "dev": "electron-vite dev",
     "build": "electron-vite build",
     "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.web.json --noEmit",
-    "test": "node --test --test-timeout=120000 --experimental-transform-types --disable-warning=ExperimentalWarning --import ./test/register.mjs \"electron/**/*.test.ts\"",
-    "test:e2e": "electron-vite build && node --test test/e2e.test.mjs test/overlay.e2e.test.mjs && node --test --experimental-transform-types --disable-warning=ExperimentalWarning --import ./test/register.mjs test/agent.e2e.test.ts",
+    "test": "node --test --test-timeout=120000 --experimental-strip-types --disable-warning=ExperimentalWarning --import ./test/register.mjs \"electron/**/*.test.ts\"",
+    "test:e2e": "electron-vite build && node --test test/window.e2e.test.mjs test/overlay.e2e.test.mjs && node --test --experimental-strip-types --disable-warning=ExperimentalWarning --import ./test/register.mjs test/agent.e2e.test.ts",
     "icons": "electron build/icons.cjs",
     "package": "cross-env CSC_IDENTITY_AUTO_DISCOVERY=false npm run build && electron-builder",
     "package:mac": "cross-env CSC_IDENTITY_AUTO_DISCOVERY=false npm run build && electron-builder --mac --arm64",
@@ -19,9 +19,9 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.1",
-    "cross-spawn": "^7.0.6",
+    "cross-spawn": "^7.1.2",
     "qrcode": "^1.5.4",
-    "tar": "^7.5.9"
+    "tar": "^8.1.7"
   },
   "devDependencies": {
     "@types/cross-spawn": "^6.0.6",
@@ -30,6 +30,7 @@
     "@types/react": "^18.3.17",
     "@types/react-dom": "^18.3.5",
     "@vitejs/plugin-react": "^4.3.4",
+    "corepack": "^0.36.0",
     "cross-env": "^10.1.0",
     "electron": "^42.4.1",
     "electron-builder": "^26.15.3",
@@ -42,6 +43,14 @@
   },
   "build": {
     "appId": "com.trymydev.app",
+    "protocols": [
+      {
+        "name": "TryMyDev link",
+        "schemes": [
+          "trymydev"
+        ]
+      }
+    ],
     "productName": "TryMyDev",
     "asar": true,
     "afterPack": "./build/after-pack.cjs",

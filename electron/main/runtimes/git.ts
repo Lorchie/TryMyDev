@@ -6,8 +6,8 @@ import { fetchArchive } from './download'
 import type { BranchLog } from '../logger'
 
 /**
- * Flutter is a Git checkout and its tool runs git to know its own version: without git, nothing
- * starts. Windows rarely has one; MinGit, Git for Windows' portable build, is put in the store.
+ * Flutter is a Git checkout and its tool runs git to know its own version, and some builds ask git about
+ * their sources. Windows rarely has git; MinGit, Git for Windows' portable build, is put in the store.
  */
 const VERSION = '2.56.0'
 
@@ -32,7 +32,7 @@ export async function ensureGit(log: BranchLog): Promise<string | undefined> {
   const archive = ARCHIVES[process.arch] ?? ARCHIVES.x64
   return withLock(`runtime:mingit-${VERSION}`, async () => {
     if (!existsSync(join(cmd, 'git.exe'))) {
-      log.line(`[runtime] MinGit ${VERSION}, for Flutter`)
+      log.line(`[runtime] MinGit ${VERSION}`)
       await fetchArchive({
         url: `https://github.com/git-for-windows/git/releases/download/v${VERSION}.windows.1/${archive.file}`,
         dest: dir(),

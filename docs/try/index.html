@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Try in TryMyDev</title>
+<style>
+  :root {
+    --blue: #6C8CFF;
+    --ink: #161513;
+    --bg: #ffffff;
+    --fg: #161513;
+    --muted: #5d5b57;
+    --card: #f6f6f4;
+    --line: #e3e2de;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161513;
+      --fg: #f1f0ec;
+      --muted: #a3a19b;
+      --card: #201f1c;
+      --line: #33312d;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    min-height: 100vh;
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    background: var(--bg);
+    color: var(--fg);
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main {
+    width: 100%;
+    max-width: 460px;
+    padding: 32px;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: var(--card);
+  }
+  .mark { display: flex; align-items: center; gap: 10px; font-weight: 600; margin-bottom: 24px; }
+  .mark svg { width: 28px; height: 28px; }
+  .mark .ink { fill: var(--fg); }
+  h1 { font-size: 20px; margin: 0 0 4px; overflow-wrap: anywhere; }
+  .what { color: var(--muted); margin: 0 0 24px; overflow-wrap: anywhere; }
+  .open {
+    display: block;
+    text-align: center;
+    padding: 12px 16px;
+    border-radius: 10px;
+    background: var(--blue);
+    color: #161513;
+    font-weight: 600;
+    text-decoration: none;
+  }
+  .open:hover { filter: brightness(1.08); }
+  .open:focus-visible, a:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
+  p.note { color: var(--muted); font-size: 14px; margin: 16px 0 0; }
+  a { color: var(--blue); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <div class="mark">
+    <svg viewBox="0 0 32 32" aria-hidden="true">
+      <path d="M16 2 A14 14 0 0 0 2 16 L16 16 Z" fill="#6C8CFF"/>
+      <path class="ink" d="M16 2 A14 14 0 0 1 30 16 L16 16 Z"/>
+      <path class="ink" d="M2 16 A14 14 0 0 0 16 30 L16 16 Z"/>
+      <path d="M30 16 A14 14 0 0 1 16 30 L16 16 Z" fill="#6C8CFF"/>
+    </svg>
+    TryMyDev
+  </div>
+
+  <section id="valid" hidden>
+    <h1 id="name"></h1>
+    <p class="what" id="kind"></p>
+    <a class="open" id="open" href="#">Open in TryMyDev</a>
+    <p class="note">TryMyDev fills in this address and shows every command before anything runs. Nothing starts until you approve.</p>
+    <p class="note">Nothing happened? <a href="https://github.com/Lorchie/TryMyDev/releases/latest" rel="noopener noreferrer">Don't have TryMyDev? Download it</a>.</p>
+  </section>
+
+  <section id="invalid" hidden>
+    <h1>Nothing to open</h1>
+    <p class="what">This link is not a GitHub repository, branch or pull request.</p>
+    <p class="note"><a href="https://github.com/Lorchie/TryMyDev" rel="noopener noreferrer">What is TryMyDev?</a></p>
+  </section>
+</main>
+<script src="try.js"></script>
+</body>
+</html>

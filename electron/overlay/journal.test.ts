@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { BrowserWindow, type WebContents } from 'electron'
 import { describe, it } from 'node:test'
-import { Journal, TIMELINE_MS, watchContents } from './journal'
+import { Journal, networkProblem, TIMELINE_MS, watchContents } from './journal'
 import { RECORDER_WORLD } from './recorder'
 
 interface StubContents {
@@ -116,6 +116,36 @@ describe('watchContents', () => {
     assert.equal(errors.length + warnings.length, 2)
   })
 
+  it("leaves out the hosting window's Electron warnings, in TryMyDev's window only", () => {
+    const warning = '%cElectron Security Warning (Insecure Content-Security-Policy)'
+    const hosted = contentsOf()
+    const ours = new Journal({})
+    watchContents(hosted.contents, ours, true)
+    hosted.stub.emit('console-message', { level: 'warning', message: warning })
+    hosted.stub.emit('console-message', { level: 'warning', message: 'The page itself mentions an Electron Security Warning' })
+    assert.equal(ours.snapshot().warnings.length, 1)
+
+    const own = contentsOf()
+    const theirs = new Journal({})
+    watchContents(own.contents, theirs)
+    own.stub.emit('console-message', { level: 'warning', message: warning })
+    assert.equal(theirs.snapshot().warnings.length, 1)
+  })
+
+  it('masks a console error before cutting its title', () => {
+    const { contents, stub } = contentsOf()
+    const journal = new Journal({})
+    watchContents(contents, journal)
+    const token = `ghp_${'A1b2C3d4E5'.repeat(4)}`
+    stub.emit('console-message', { level: 'error', message: `${'x'.repeat(190)} ${token} tail` })
+    stub.emit('console-message', {}, 3, `${'y'.repeat(195)} Bearer abcdefghijklmnop0123`, 1, 'a.js')
+    const [second, first] = journal.snapshot().errors
+    for (const entry of [first, second]) {
+      assert.ok(!/ghp_|A1b2|abcdefgh/.test(entry.text), entry.text.slice(-40))
+      assert.ok(entry.text.endsWith('…'), entry.text.slice(-40))
+    }
+  })
+
   it('records navigation, failed loads, crashes and hangs', () => {
     const { contents, stub } = contentsOf()
     const journal = new Journal({})
@@ -198,5 +228,34 @@ describe('watchContents', () => {
     }
     const recording = watchContents(contents, new Journal({}))
     await recording.take()
+  })
+})
+
+describe('networkProblem', () => {
+  const context = { home: 'C:\Users\Jerome', hostname: 'DESK-1' }
+  const call = { method: 'POST', url: 'http://127.0.0.1:8765/api/generate', type: 'Fetch' }
+
+  it('makes a server error on a call an error, and a missing image a warning', () => {
+    assert.deepEqual(networkProblem(call, { status: 502, statusText: 'Bad Gateway' }, context), {
+      kind: 'error',
+      text: 'Network: POST http://127.0.0.1:8765/api/generate → 502 Bad Gateway'
+    })
+    assert.equal(networkProblem({ method: 'GET', url: 'http://x/logo.png', type: 'Image' }, { status: 404 }, context)?.kind, 'warning')
+    assert.equal(networkProblem(call, { status: 404 }, context)?.kind, 'warning')
+    assert.equal(networkProblem({ ...call, type: 'Document' }, { status: 404 }, context)?.kind, 'error')
+  })
+
+  it('says nothing of a success, a cancelled request, or the page itself failing to load', () => {
+    assert.equal(networkProblem(call, { status: 304 }, context), undefined)
+    assert.equal(networkProblem(call, { failed: 'net::ERR_ABORTED' }, context), undefined)
+    assert.equal(networkProblem(call, { failed: 'net::ERR_FAILED', canceled: true }, context), undefined)
+    assert.equal(networkProblem({ ...call, type: 'Document' }, { failed: 'net::ERR_CONNECTION_REFUSED' }, context), undefined)
+    assert.equal(networkProblem({ ...call, url: 'data:image/png;base64,AA' }, { status: 500 }, context), undefined)
+  })
+
+  it('masks the address', () => {
+    const problem = networkProblem({ ...call, url: 'https://api.example.com/v1?key=sk-secret' }, { failed: 'net::ERR_TIMED_OUT' }, context)
+    assert.equal(problem?.kind, 'error')
+    assert.doesNotMatch(problem?.text ?? '', /sk-secret/)
   })
 })

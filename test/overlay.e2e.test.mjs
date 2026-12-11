@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -65,6 +65,7 @@ let page
 let overlay
 let log
 let settings
+let pull
 
 before(async () => {
   dir = mkdtempSync(join(tmpdir(), 'trymydev-overlay-e2e-'))
@@ -94,13 +95,26 @@ document.getElementById('export').addEventListener('click', () => console.error(
   log = join(dir, 'branch.log')
   writeFileSync(log, 'server ready\nconnecting with api_key=xyz789\n')
   settings = join(dir, 'overlay.json')
+  pull = join(dir, 'pull.json')
+  writeFileSync(
+    pull,
+    JSON.stringify({
+      number: 7,
+      url: 'https://github.com/owner/fixture/pull/7',
+      title: 'Fix the export',
+      author: 'someone',
+      body: '## How to test\n\n- [ ] Export a mesh\n- [x] Open the app\n\n<img src=x onerror="document.title=1">',
+      checks: {},
+      fetchedAt: '2026-11-19T00:00:00.000Z'
+    })
+  )
 
   const overlayOptions = {
     page: join(built, 'out', 'renderer', 'overlay.html'),
     preload: join(built, 'out', 'preload', 'overlay.js'),
     label: 'Fixture · main',
     settings,
-    report: { source: 'owner/fixture · main', commit: '0123456789abcdef', log }
+    report: { source: 'owner/fixture · main', commit: '0123456789abcdef', log, pull }
   }
   app = spawn(
     electron,
@@ -176,8 +190,8 @@ describe('overlay in a tested Electron application', () => {
     })
     const md = report.markdown
     assert.match(md, /Clicked button#export "Export mesh"/)
-    assert.match(md, /Console error: Export failed: token=\[redacted\]/)
-    assert.match(md, /Typed in input\[text\]#name "Your name"/)
+    assert.match(md, /Console error: Export failed: token=\\\[redacted\\\]/)
+    assert.match(md, /Typed in input\\\[text\\\]#name "Your name"/)
     assert.match(md, /- Source: owner\/fixture · main · commit 0123456789ab/)
     assert.match(report.logs, /api_key=\[redacted\]/)
     assert.match(report.screenshot ?? '', /^data:image\/png;base64,/)
@@ -190,10 +204,36 @@ describe('overlay in a tested Electron application', () => {
     await overlay.evaluate('window.overlay.report.close()')
   })
 
+  it("shows the pull request's text, and saves the boxes the tester ticks", async () => {
+    await overlay.evaluate(`document.getElementById('toggle').click()`)
+    await until(() => overlay.evaluate(`document.querySelector('.tool')?.textContent.startsWith('Pull request #7')`))
+    await overlay.evaluate(`document.querySelector('.tool').click()`)
+    await until(() => overlay.evaluate(`document.body.dataset.view === 'pull'`))
+    assert.equal(await overlay.evaluate(`document.getElementById('pull-title').textContent`), 'Fix the export')
+    assert.match(await overlay.evaluate(`document.getElementById('pull-sub').textContent`), /#7 · by someone · 1\/2 checked/)
+    // HTML in the text is never drawn: an image that is no web address is left out.
+    assert.equal(await overlay.evaluate(`document.querySelectorAll('#pull-text img').length`), 0)
+    assert.equal(await overlay.evaluate(`document.title`), 'TryMyDev overlay')
+    assert.doesNotMatch(await overlay.evaluate(`document.getElementById('pull-text').textContent`), /onerror/)
+    await overlay.evaluate(`document.querySelector('#pull-text input[type=checkbox]').click()`)
+    await until(() => JSON.parse(readFileSync(pull, 'utf-8')).checks['Export a mesh'] === true)
+    await until(() => overlay.evaluate(`document.getElementById('pull-sub').textContent.includes('2/2 checked')`))
+    const prepared = await overlay.evaluate('window.overlay.report.start()')
+    assert.match(
+      prepared.markdown,
+      /## Pull request checklist \(2\/2\)\n\n\[Fix the export\]\(https:\/\/github.com\/owner\/fixture\/pull\/7\)\n\n- \[x\] Export a mesh\n- \[x\] Open the app/
+    )
+    await overlay.evaluate('window.overlay.report.close()')
+    await overlay.evaluate(`document.getElementById('pull-back').click()`)
+    await until(() => overlay.evaluate(`document.body.dataset.view === 'menu'`))
+    await overlay.evaluate(`document.querySelector('[data-close]').click()`)
+    await until(() => overlay.evaluate(`(document.body.dataset.view ?? 'button') === 'button'`))
+  })
+
   it('opens its report form on top of the application', async () => {
     await overlay.evaluate(`document.getElementById('toggle').click()`)
     await until(() => overlay.evaluate(`document.body.dataset.view === 'menu'`))
-    await overlay.evaluate(`document.querySelector('.tool').click()`)
+    await overlay.evaluate(`[...document.querySelectorAll('.tool')].find((b) => b.textContent.startsWith('Report')).click()`)
     await until(() => overlay.evaluate(`document.body.dataset.view === 'report' && !document.getElementById('save').disabled`))
     const size = await until(async () => {
       const current = await overlay.evaluate('({ width: innerWidth, height: innerHeight })')
@@ -212,7 +252,15 @@ describe('overlay in a tested Electron application', () => {
     const anchor = await overlay.evaluate('window.overlay.drop(20, 100)')
     assert.equal(anchor.side, 'left')
     await until(() => overlay.evaluate('innerWidth === 52'))
-    await until(() => existsSync(settings))
-    assert.equal(JSON.parse(readFileSync(settings, 'utf-8')).anchor.side, 'left')
+    // Written without a temporary file: it exists, empty, before it holds the anchor.
+    const saved = () => {
+      try {
+        return JSON.parse(readFileSync(settings, 'utf-8'))
+      } catch {
+        return undefined
+      }
+    }
+    await until(() => saved() !== undefined)
+    assert.equal(saved().anchor.side, 'left')
   })
 })

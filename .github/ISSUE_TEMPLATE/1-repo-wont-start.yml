@@ -1,0 +1,56 @@
+name: 🚧 This repo won't start
+description: TryMyDev could not download, install, build or start a repository.
+title: "[Repo] "
+labels: ["compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks — every repository that fails helps TryMyDev start more of them.
+        When a start fails, TryMyDev's error window has **Open an issue**, which fills this form for you, and
+        **Copy report**, to paste below. The report carries TryMyDev's version and your system. Tokens, e-mails and
+        user folders are masked by pattern, which can miss things: read it before posting, this issue is public.
+  - type: input
+    id: source
+    attributes:
+      label: What you pasted into TryMyDev
+      description: The branch, fork or pull request — or describe the local project if it is not public.
+      placeholder: https://github.com/owner/project/tree/my-branch
+    validations:
+      required: true
+  - type: dropdown
+    id: step
+    attributes:
+      label: Where it stopped
+      options:
+        - Download
+        - Install
+        - Build
+        - Start (it built, but the application did not open or closed at once)
+        - It opened, but does not work
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: The report
+      description: Error window → **Copy report**, then paste here (**Open an issue** fills it in). Read it before posting.
+      render: markdown
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options:
+        - Windows
+        - macOS
+        - Linux
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: Does the project start by hand on your machine? Did it work with TryMyDev before?

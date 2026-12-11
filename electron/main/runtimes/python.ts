@@ -8,7 +8,7 @@ import { fetchArchive, findBinary } from './download'
 import type { BranchLog } from '../logger'
 
 /** The Python a manifest gets when it names none. */
-const PY_DEFAULT = '3.12'
+export const PYTHON_DEFAULT = '3.12'
 /** uv installs each wheel once and hardlinks it into every environment. */
 const UV_VERSION = '0.12.12'
 
@@ -39,7 +39,7 @@ export interface PythonRuntime {
 
 /** "3.13.7", "3.13" or "3.13.x", as uv expects them. */
 function request(version: string | undefined): string {
-  return (version ?? PY_DEFAULT).trim().replace(/^v/, '').replace(/\.x$/, '')
+  return (version ?? PYTHON_DEFAULT).trim().replace(/^v/, '').replace(/\.x$/, '')
 }
 
 /**
@@ -54,8 +54,11 @@ export async function ensurePython(
   log: BranchLog,
   proxy?: string
 ): Promise<PythonRuntime> {
-  const wanted = request(version)
+  const exact = request(version)
   await mkdir(pythonsDir(), { recursive: true })
+  // A patch release newer than the uv shipped knows (home-assistant's 3.14.10): the newest of its line uv has.
+  const wanted = /^\d+\.\d+\.\d+$/.test(exact) && !(await uvKnows(exact, uvBin, log, proxy)) ? exact.split('.').slice(0, 2).join('.') : exact
+  if (wanted !== exact) log.line(`[runtime] Python ${exact} is not one uv can install yet: taking the newest ${wanted}`)
   const ctx: RunContext = { toolchain: { pathDirs: [], uvBin, proxy }, cwd: pythonsDir(), log }
 
   const installed = await findPython(wanted, ctx)
@@ -72,6 +75,17 @@ export async function ensurePython(
     log.line(`[runtime] Python ready: ${ready.bin} (${ready.id})`)
     return ready
   })
+}
+
+/** Whether uv has a download for that exact version: `uv python list` reads the list uv ships with. */
+async function uvKnows(version: string, uvBin: string, log: BranchLog, proxy?: string): Promise<boolean> {
+  const ctx: RunContext = { toolchain: { pathDirs: [], uvBin, proxy }, cwd: pythonsDir(), log }
+  try {
+    const listed = await capture(`uv python list ${version} --all-versions --only-downloads`, ctx, { quiet: true })
+    return listed.includes(`cpython-${version}-`)
+  } catch {
+    return true
+  }
 }
 
 async function findPython(wanted: string, ctx: RunContext): Promise<PythonRuntime | null> {

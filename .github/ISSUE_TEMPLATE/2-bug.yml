@@ -1,0 +1,51 @@
+name: 🐞 Bug in TryMyDev
+description: Something in TryMyDev itself is broken — its window, the tools button, storage, agent access…
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A repository that will not build or start? Use **🚧 This repo won't start** instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: And what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Settings
+        2. Click…
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options:
+        - Windows
+        - macOS
+        - Linux
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: TryMyDev version
+      description: "TryMyDev → Settings → About shows it; **Copy system info** there copies it with your system."
+      placeholder: "0.4.0"
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: |
+        TryMyDev's own log is `logs/main.log` in its data folder: on Windows `%LOCALAPPDATA%\TryMyDev`
+        (`%APPDATA%\TryMyDev` for a profile created by an older version), on macOS
+        `~/Library/Application Support/TryMyDev`, on Linux `~/.config/TryMyDev`.
+        It is not masked: remove anything private before posting.
+      render: text

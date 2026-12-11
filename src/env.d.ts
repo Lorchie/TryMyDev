@@ -52,6 +52,9 @@ export interface JobError {
   logTail: string
   logPath: string
   hint?: string
+  summary?: string
+  forDeveloper?: boolean
+  fix?: 'build-tools' | 'rust' | 'long-paths'
 }
 
 export interface Approval {
@@ -62,8 +65,10 @@ export interface Approval {
   upstream?: string
   foreign: boolean
   manifestHash: string
-  source?: 'repository' | 'provided' | 'detected' | 'builtin'
+  source?: 'repository' | 'provided' | 'proposed' | 'detected' | 'builtin'
   commands: string[]
+  /** Where the fallbacks begin in `commands`. */
+  fallbackFrom?: number
   settings: string[]
   downloads: string[]
   warnings: string[]
@@ -75,6 +80,17 @@ export interface Approval {
     changes: Array<{ file: string; added: boolean; lines: string[] }>
     unavailable?: string
   }
+  /** Approved for this fork before, with other install files. */
+  installChanged?: boolean
+  /** The lockfiles against osv.dev. */
+  dependencies?: {
+    malicious: Array<{ id: string; ecosystem: string; name: string; version: string; summary?: string; file: string }>
+    vulnerable: number
+    nothing?: boolean
+    unavailable?: string
+  }
+  /** The install scripts against a few patterns malware uses. */
+  suspicious?: Array<{ rule: string; file: string; line: number; excerpt: string }>
 }
 
 export interface UsageEntry {
@@ -89,8 +105,16 @@ export interface UsageEntry {
 
 export type Theme = 'system' | 'dark' | 'light'
 
+export interface ExternalClient {
+  id: string
+  label: string
+  where: string
+}
+
 export interface Settings {
   githubToken: boolean
+  /** GitHub answered 401 to the saved token since TryMyDev started: requests go anonymously. */
+  githubTokenRejected: boolean
   /** Unused data removed when TryMyDev starts. */
   autoCleanup: boolean
   /** The tools overlay on tested applications. */
@@ -130,6 +154,8 @@ export interface Api {
   /** `automatic`: skipped without a GitHub token, whose anonymous checks count against 60 an hour. */
   refresh: (appId?: string, automatic?: boolean) => Promise<AppView[]>
   shortcut: (key: string) => Promise<string>
+  hasShortcut: (key: string) => Promise<boolean>
+  removeShortcut: (key: string) => Promise<void>
   /** A QR code of an Expo address, as an image. */
   qrImage: (text: string) => Promise<string>
   /** The bug report of a branch running on Android: prepared, previewed, saved. */
@@ -138,6 +164,21 @@ export interface Api {
   /** The file name saved, or null when the tester cancelled. */
   reportSave: (key: string, description: string, screenshot: boolean) => Promise<string | null>
   reportClose: (key: string) => Promise<void>
+  /** The report of a failed start, for the developer: its Markdown, then saved as an .html page where the tester chooses. */
+  failurePreview: (key: string) => Promise<string>
+  failureSave: (key: string) => Promise<string | null>
+  /** Opens the "won't start" issue form, filled; `copied` when the whole report went to the clipboard instead. */
+  openIssue: (key: string) => Promise<{ reported: boolean; copied: boolean }>
+  version: () => Promise<string>
+  /** TryMyDev's version, the system and the GPU, masked, to the clipboard. */
+  copySystemInfo: () => Promise<void>
+  applyFix: (key: string, fix: 'build-tools' | 'rust' | 'long-paths') => Promise<string>
+  /** How an application runs, as manifest text; with a branch, the way that last started it. */
+  manifest: (appId: string, key?: string) => Promise<{ text: string; source?: Approval['source']; edited: boolean; tried?: string }>
+  /** Validated, then used for every branch of the application; null goes back to the repository, profile or detection. */
+  setManifest: (appId: string, text: string | null) => Promise<AppView[]>
+  /** The file name saved, or null when the tester cancelled. */
+  saveManifest: (text: string) => Promise<string | null>
   approve: (appId: string, hash: string, key: string) => Promise<void>
   usage: () => Promise<UsageEntry[]>
   prune: () => Promise<number>
@@ -145,20 +186,40 @@ export interface Api {
   setGithubToken: (token: string | null) => Promise<Settings & { limit?: number }>
   setPreference: (name: 'autoCleanup' | 'overlay' | 'agent', value: boolean) => Promise<Settings>
   setTheme: (theme: Theme) => Promise<Settings>
-  copyAgentCommand: () => Promise<void>
   renewAgentToken: () => Promise<void>
+  /** A pull request's text and the tester's ticks, or null for a branch that is none. */
+  pull: (key: string) => Promise<PullView | null>
+  pullCheck: (key: string, task: string, done: boolean) => Promise<PullView>
+  /** Reads the text from GitHub again: one call. */
+  pullRefresh: (key: string) => Promise<PullView>
   openLogs: (appId: string, key: string) => Promise<void>
   openAppLog: () => Promise<string>
   reportError: (message: string) => Promise<void>
   showItem: (path: string) => Promise<void>
   openExternal: (url: string) => Promise<void>
   copy: (text: string) => Promise<void>
+  externalClients: () => Promise<ExternalClient[]>
+  copyClientConfig: (id: string) => Promise<void>
   onStep: (cb: (p: JobEvent) => void) => () => void
   onLog: (cb: (p: { key: string; line: string }) => void) => () => void
   onError: (cb: (p: JobError) => void) => () => void
   onApproval: (cb: (p: { key: string; approval: Approval }) => void) => () => void
   onUpdated: (cb: (p: { key: string }) => void) => () => void
   onRemote: (cb: (p: { key: string; remoteSha: string | null }) => void) => () => void
+  /** A `trymydev://` link arrived: `takeLink` gives its GitHub address. */
+  onLink: (cb: () => void) => () => void
+  takeLink: () => Promise<string | undefined>
+}
+
+export interface PullView {
+  number: number
+  url: string
+  title: string
+  author?: string
+  body: string
+  /** The tester's ticks by task key; they win over the text's own. */
+  checks: Record<string, boolean>
+  fetchedAt: string
 }
 
 export interface OverlayAnchor {
@@ -173,6 +234,11 @@ export interface OverlayApi {
   /** The view covers the window while the button moves; where it was, in the window. */
   drag: () => Promise<{ x: number; y: number }>
   drop: (x: number, y: number) => Promise<OverlayAnchor>
+  pull: {
+    get: () => Promise<PullView | null>
+    check: (task: string, done: boolean) => Promise<PullView>
+    open: (url: string) => Promise<void>
+  }
   report: {
     start: () => Promise<{ markdown: string; logs: string; screenshot?: string }>
     preview: (description: string) => Promise<string>

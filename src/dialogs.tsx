@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { ExternalAIPanel } from './ai'
 import type { AppView, Approval, BranchView, JobError, Settings, Theme, UsageEntry } from './env'
 
 /** What the tester sees of a start, in order; the main process numbers its events the same way. */
@@ -278,9 +279,21 @@ export function BranchFootprint({ branchKey }: { branchKey: string }): JSX.Eleme
   )
 }
 
+const APPROVE_DELAY_MS = 1000
+const MALICIOUS_DELAY_MS = 5000
+
+/** Never "safe": new malware is in no list, and a project's own code is not checked. */
+function dependencyNote(scan: NonNullable<Approval['dependencies']>): string {
+  if (scan.unavailable) return `Not checked — ${scan.unavailable}.`
+  if (scan.nothing) return 'Not checked — no lockfile to compare with osv.dev.'
+  const vulnerable = scan.vulnerable > 0 ? ` ${scan.vulnerable} with known vulnerabilities, as old lockfiles often have.` : ''
+  return `No known malicious package (osv.dev).${vulnerable} This does not make the code safe.`
+}
+
 const MANIFEST_LABEL: Record<string, string> = {
   repository: 'Committed in the repository',
-  provided: 'Given to you by the developer',
+  provided: 'Given by the developer, or edited by you',
+  proposed: 'Proposed by your AI client',
   builtin: 'Shipped with TryMyDev',
   detected: 'Guessed from the project'
 }
@@ -294,15 +307,27 @@ export function ApprovalDialog({
   approval,
   branchKey,
   branch,
+  replaced,
   onClose,
   onApproved
 }: {
   approval: Approval
   branchKey: string
   branch?: BranchView
+  /** A newer approval of the same branch took the place of the one shown. */
+  replaced?: boolean
   onClose: () => void
   onApproved: () => void
 }): JSX.Element {
+  // A click already on its way when the dialog appears approves nothing.
+  const [armed, setArmed] = useState(false)
+  const malicious = approval.dependencies?.malicious ?? []
+  const suspicious = approval.suspicious ?? []
+  useEffect(() => {
+    // A known malicious package is read before anything can be approved.
+    const timer = setTimeout(() => setArmed(true), malicious.length > 0 ? MALICIOUS_DELAY_MS : APPROVE_DELAY_MS)
+    return () => clearTimeout(timer)
+  }, [malicious.length])
   const owner = approval.repo.split('/')[0]
   const changed = new Set(approval.changed ?? [])
   const lines = [...changed].map((i) => i + 1)
@@ -326,6 +351,7 @@ export function ApprovalDialog({
           </button>
           <button
             className="primary"
+            disabled={!armed}
             onClick={() => {
               // The run itself takes minutes; its progress shows on the branch card.
               void window.trymydev.approve(approval.appId, approval.manifestHash, branchKey)
@@ -337,6 +363,12 @@ export function ApprovalDialog({
         </>
       }
     >
+      {replaced && (
+        <div className="hint warn" role="alert">
+          <b aria-hidden="true">!</b>
+          <span>This branch asked again while you were reading, and something changed: read it again before approving.</span>
+        </div>
+      )}
       <dl className="facts">
         <dt>Source</dt>
         <dd>
@@ -346,7 +378,32 @@ export function ApprovalDialog({
         <dd>{MANIFEST_LABEL[approval.source ?? 'detected']}</dd>
         <dt>Runs as</dt>
         <dd>Your {systemName()} account — this code can read your files.</dd>
+        {approval.dependencies && malicious.length === 0 && (
+          <>
+            <dt>Dependencies</dt>
+            <dd>{dependencyNote(approval.dependencies)}</dd>
+          </>
+        )}
       </dl>
+      {malicious.length > 0 && (
+        <div className="hint danger" role="alert">
+          <b aria-hidden="true">!</b>
+          <span>
+            {malicious.length === 1 ? 'A package' : `${malicious.length} packages`} this code installs{' '}
+            {malicious.length === 1 ? 'is' : 'are'} known to be malicious (OpenSSF, through osv.dev). Do not approve unless
+            you know why {malicious.length === 1 ? 'it is' : 'they are'} there.
+          </span>
+        </div>
+      )}
+      {suspicious.length > 0 && (
+        <div className="hint warn" role="note">
+          <b aria-hidden="true">!</b>
+          <span>
+            What these commands run looks like what malware does in {suspicious.length === 1 ? 'one place' : `${suspicious.length} places`} —
+            read it below. A project's own installer may do the same for good reasons.
+          </span>
+        </div>
+      )}
       {approval.local && (
         <div className="hint" role="note">
           <b aria-hidden="true">i</b>
@@ -373,6 +430,15 @@ export function ApprovalDialog({
           </span>
         </div>
       )}
+      {approval.installChanged && (
+        <div className="hint warn" role="note">
+          <b aria-hidden="true">!</b>
+          <span>
+            You approved these commands for this fork before, but its install files changed since: what npm, pip or
+            Gradle run may be different now.
+          </span>
+        </div>
+      )}
       {(approval.install?.changes.length ?? 0) > 0 && (
         <div className="hint warn" role="note">
           <b aria-hidden="true">!</b>
@@ -388,11 +454,31 @@ export function ApprovalDialog({
           <span>{warning}</span>
         </div>
       ))}
+      {malicious.length > 0 && (
+        <div className="block">
+          <h3>Known malicious packages</h3>
+          <pre className="log">
+            {malicious.map((m) => `${m.name}@${m.version} (${m.ecosystem}) — ${m.id}, in ${m.file}${m.summary ? `\n  ${m.summary}` : ''}`).join('\n')}
+          </pre>
+        </div>
+      )}
+      {suspicious.length > 0 && (
+        <div className="block">
+          <h3>Install code to read</h3>
+          <pre className="log">{suspicious.map((s) => `${s.file}:${s.line} — ${s.rule}\n  ${s.excerpt}`).join('\n')}</pre>
+        </div>
+      )}
       <div className="block">
         <h3>1 · Commands that will run</h3>
+        {approval.fallbackFrom !== undefined && (
+          <p className="note">
+            From line {approval.fallbackFrom + 1}: other ways to start, tried in order only if the one before fails to
+            build or to start.
+          </p>
+        )}
         <ol className="commands">
           {approval.commands.map((command, i) => (
-            <li key={i} className={changed.has(i) ? 'changed' : undefined}>
+            <li key={i} className={[changed.has(i) ? 'changed' : '', i === approval.fallbackFrom ? 'fallback' : ''].join(' ').trim() || undefined}>
               <span className="n" aria-hidden="true">
                 {i + 1}
               </span>
@@ -411,7 +497,8 @@ export function ApprovalDialog({
             </p>
           ) : approval.install.changes.length === 0 ? (
             <p className="note">
-              Same install files as {approval.install.against}: npm, pip and Gradle run what the official project runs.
+              Same install files as {approval.install.against}: the files npm, pip and Gradle read at install match the
+              official project's.
             </p>
           ) : (
             approval.install.changes.map((change) => (
@@ -448,18 +535,30 @@ export function ApprovalDialog({
 /** Lines of a log that say something failed, shown in red. */
 const BAD_LINE = /\b(error|failed|fatal|exception|traceback)\b|ERR!/i
 
+const FIX_LABEL: Record<NonNullable<JobError['fix']>, string> = {
+  'build-tools': 'Install build tools',
+  rust: 'Install Rust',
+  'long-paths': 'Enable long paths'
+}
+
 export function ErrorDialog({
   error,
   app,
   branch,
-  onClose
+  onClose,
+  onEditManifest
 }: {
   error: JobError
   app?: AppView
   branch?: BranchView
   onClose: () => void
+  onEditManifest?: () => void
 }): JSX.Element {
   const [copied, setCopied] = useState(false)
+  const [saved, setSaved] = useState<string | null>(null)
+  const [issue, setIssue] = useState<string | null>(null)
+  const [preview, setPreview] = useState<string | null>(null)
+  const [install, setInstall] = useState<{ state: 'busy' | 'done' | 'failed'; note?: string } | null>(null)
   const phase = error.phase ?? PHASES.length - 1
   const report = [
     `Step: ${error.step}`,
@@ -475,7 +574,7 @@ export function ErrorDialog({
 
   return (
     <Modal
-      title={`${PHASES[phase]} failed`}
+      title={error.step === 'manifest' ? 'Could not read the project' : `${PHASES[phase]} failed`}
       sub={sub || undefined}
       tone="error"
       width="wide"
@@ -491,15 +590,47 @@ export function ErrorDialog({
             Close
           </button>
           <button
-            className="primary"
+            className={error.forDeveloper === false ? 'primary' : 'ghost'}
             onClick={() => {
-              window.trymydev.copy(report)
-              setCopied(true)
-              setTimeout(() => setCopied(false), 1500)
+              // The masked report — it goes into public issues; the raw text only for a failure TryMyDev no longer knows.
+              void window.trymydev
+                .failurePreview(error.key)
+                .catch(() => report)
+                .then((text) => {
+                  void window.trymydev.copy(text || report)
+                  setCopied(true)
+                  setTimeout(() => setCopied(false), 1500)
+                })
             }}
           >
             {copied ? '✓ Copied' : 'Copy report'}
           </button>
+          <button
+            className="ghost"
+            onClick={() =>
+              void window.trymydev.openIssue(error.key).then(
+                ({ reported, copied }) =>
+                  setIssue(
+                    !reported
+                      ? 'The issue opened in your browser without the report: click Copy report, paste it into the form and read it before posting — the issue is public.'
+                      : copied
+                        ? 'The report was too long for the link: the form holds its beginning and end, and the whole report is in your clipboard — paste it over the shortened one. Read it before posting: the issue is public.'
+                        : 'The issue opened in your browser with the report filled in. It is masked by pattern — read it before posting: the issue is public.'
+                  ),
+                (err) => setIssue(clean(err))
+              )
+            }
+          >
+            Open an issue
+          </button>
+          {error.summary !== undefined && (
+            <button
+              className={error.forDeveloper === false ? 'ghost' : 'primary'}
+              onClick={() => void window.trymydev.failureSave(error.key).then((name) => name && setSaved(name))}
+            >
+              {saved ? '✓ Report saved' : 'Save report for the developer'}
+            </button>
+          )}
         </>
       }
     >
@@ -511,20 +642,108 @@ export function ErrorDialog({
           </li>
         ))}
       </ol>
-      <div className="block">
-        <h3>What happened</h3>
-        <p className="message">{error.message}</p>
-      </div>
+      {error.summary ? (
+        <p className="lead" role="alert">
+          {error.summary}
+        </p>
+      ) : (
+        <div className="block">
+          <h3>What happened</h3>
+          <p className="message">{error.message}</p>
+        </div>
+      )}
+      {saved && (
+        <p className="note">
+          Saved as {saved}: send this file to the developer. It is masked — tokens, e-mail addresses, your user folder —
+          but read it before sending.
+        </p>
+      )}
+      {issue && (
+        <p className="note" role="status">
+          {issue}
+        </p>
+      )}
       {error.hint && (
         <div className="hint">
           <b aria-hidden="true">→</b>
           <div>
             <strong>What you can do</strong>
             <span>{error.hint}</span>
+            {error.fix && (
+              <div className="fix">
+                {install?.state === 'done' ? (
+                  <button
+                    className="primary"
+                    onClick={() => {
+                      void window.trymydev.start(error.key)
+                      onClose()
+                    }}
+                  >
+                    Start again
+                  </button>
+                ) : (
+                  <button
+                    className="primary"
+                    disabled={install?.state === 'busy'}
+                    onClick={() => {
+                      setInstall({ state: 'busy' })
+                      window.trymydev.applyFix(error.key, error.fix!).then(
+                        (note) => setInstall({ state: 'done', note }),
+                        (err: Error) => setInstall({ state: 'failed', note: err.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '') })
+                      )
+                    }}
+                  >
+                    {install?.state === 'busy' ? 'Installing…' : FIX_LABEL[error.fix]}
+                  </button>
+                )}
+                {install?.state === 'busy' && (
+                  <span className="note">
+                    {error.fix === 'long-paths'
+                      ? "Accept Windows' prompt."
+                      : error.fix === 'build-tools' && window.trymydev.platform === 'win32'
+                        ? "Accept Windows' prompt; Microsoft's installer shows its progress (about 10 minutes)."
+                        : 'Downloading and installing…'}
+                  </span>
+                )}
+                {install?.note && <span className="note">{install.note}</span>}
+              </div>
+            )}
           </div>
         </div>
       )}
-      <details open>
+      {onEditManifest && error.step !== 'running' && (
+        <div className="hint">
+          <b aria-hidden="true">→</b>
+          <div>
+            <strong>Know how it should start?</strong>
+            <span>Change the commands TryMyDev runs for {app?.name ?? 'this application'}, then start again.</span>
+            <div className="fix">
+              <button className="ghost" onClick={onEditManifest}>
+                Edit how it runs
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {error.summary && (
+        <details>
+          <summary>The error, for the developer</summary>
+          <p className="message">{error.message}</p>
+        </details>
+      )}
+      {error.summary !== undefined && (
+        <details
+          onToggle={(e) => {
+            if ((e.currentTarget as HTMLDetailsElement).open && preview === null) {
+              void window.trymydev.failurePreview(error.key).then(setPreview, () => setPreview(''))
+            }
+          }}
+        >
+          <summary>What the report holds</summary>
+          <pre className="log">{preview ?? 'Preparing…'}</pre>
+        </details>
+      )}
+      <details open={!error.summary}>
         <summary>Last lines of the log</summary>
         <pre className="log">
           {error.logTail
@@ -537,6 +756,111 @@ export function ErrorDialog({
             : 'No output.'}
         </pre>
       </details>
+    </Modal>
+  )
+}
+
+/**
+ * How an application installs, builds and starts, as its manifest: edited here when TryMyDev guessed wrong —
+ * the next start asks for approval again — and saved as trymydev.json for its developer to commit.
+ */
+export function ManifestDialog({
+  app,
+  branchKey,
+  onClose,
+  onSaved
+}: {
+  app: AppView
+  branchKey?: string
+  onClose: () => void
+  onSaved: () => void
+}): JSX.Element {
+  const [text, setText] = useState<string | null>(null)
+  const [source, setSource] = useState<Approval['source']>()
+  const [edited, setEdited] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [saved, setSaved] = useState<string | null>(null)
+  useEffect(() => {
+    window.trymydev.manifest(app.id, branchKey).then(
+      (m) => {
+        setText(m.text)
+        setSource(m.source)
+        setEdited(m.edited)
+      },
+      (err) => setError(clean(err))
+    )
+  }, [app.id, branchKey])
+
+  const use = async (value: string | null): Promise<void> => {
+    setError(null)
+    try {
+      await window.trymydev.setManifest(app.id, value)
+      if (branchKey) void window.trymydev.start(branchKey)
+      onSaved()
+    } catch (err) {
+      setError(clean(err))
+    }
+  }
+  const repository = source === 'repository'
+
+  return (
+    <Modal
+      title="How it runs"
+      sub={app.name}
+      width="wide"
+      onClose={onClose}
+      actions={
+        <>
+          {edited && (
+            <button className="ghost aside-action" onClick={() => void use(null)}>
+              Undo my changes
+            </button>
+          )}
+          <button className="ghost" onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            className="ghost"
+            disabled={text === null}
+            onClick={() => {
+              setError(null)
+              window.trymydev.saveManifest(text ?? '').then(setSaved, (err) => setError(clean(err)))
+            }}
+          >
+            {saved ? '✓ Saved' : 'Save as trymydev.json…'}
+          </button>
+          <button className="primary" disabled={text === null || repository} onClick={() => void use(text)}>
+            {branchKey ? 'Use and start' : 'Use for this application'}
+          </button>
+        </>
+      }
+    >
+      <p className="message">
+        {repository
+          ? 'The repository has its own trymydev.json: it is what runs, and an edit here would be ignored. Change it in the project.'
+          : source === 'detected' || source === undefined
+            ? 'TryMyDev guessed this from the project. Fix what it got wrong — every command is shown for approval before it runs.'
+            : 'Change what it installs, builds or runs — every command is shown for approval before it runs.'}
+      </p>
+      <textarea
+        aria-label="Manifest"
+        className="manifest-editor"
+        value={text ?? 'Reading…'}
+        readOnly={text === null}
+        spellCheck={false}
+        rows={18}
+        onChange={(e) => setText(e.target.value)}
+      />
+      <span className="small-help">
+        Commit it at the root of the project as trymydev.json: every tester then gets it, and nothing is guessed.
+        {saved && ` Saved as ${saved}.`}
+      </span>
+      {error && (
+        <div className="alert" role="alert">
+          <b aria-hidden="true">!</b>
+          <span>{error}</span>
+        </div>
+      )}
     </Modal>
   )
 }
@@ -558,13 +882,16 @@ export function LocalFolderButton({ onPicked }: { onPicked: (path: string) => vo
 }
 
 export function AddAppDialog({
+  initialUrl,
   onClose,
   onAdded
 }: {
+  /** From a `trymydev://` link: shown in the box, added only when the tester clicks. */
+  initialUrl?: string
   onClose: () => void
   onAdded: () => void
 }): JSX.Element {
-  const [url, setUrl] = useState('')
+  const [url, setUrl] = useState(initialUrl ?? '')
   const [manifest, setManifest] = useState('')
   const [showManifest, setShowManifest] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -780,16 +1107,20 @@ const pick = (settings: Settings): Pick<Settings, 'autoCleanup' | 'overlay' | 'a
 /** The GitHub token: checked with GitHub before it is kept, never shown again. */
 export function SettingsDialog({ onClose }: { onClose: () => void }): JSX.Element {
   const [saved, setSaved] = useState<boolean | null>(null)
+  const [rejected, setRejected] = useState(false)
   const [token, setToken] = useState('')
   const [status, setStatus] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [agentNote, setAgentNote] = useState<string | null>(null)
-  const [copied, setCopied] = useState(false)
   const [prefs, setPrefs] = useState<ReturnType<typeof pick> | null>(null)
+  const [version, setVersion] = useState<string | null>(null)
+  const [infoCopied, setInfoCopied] = useState(false)
 
   useEffect(() => {
+    void window.trymydev.version().then(setVersion, () => setVersion(null))
     void window.trymydev.getSettings().then((settings) => {
       setSaved(settings.githubToken)
+      setRejected(settings.githubTokenRejected)
       setPrefs(pick(settings))
     })
   }, [])
@@ -809,6 +1140,7 @@ export function SettingsDialog({ onClose }: { onClose: () => void }): JSX.Elemen
     try {
       const result = await window.trymydev.setGithubToken(value)
       setSaved(result.githubToken)
+      setRejected(result.githubTokenRejected)
       setToken('')
       setStatus(
         result.githubToken
@@ -839,7 +1171,7 @@ export function SettingsDialog({ onClose }: { onClose: () => void }): JSX.Elemen
       name: 'agent',
       section: 'Agent access',
       label: 'Let an AI agent test the applications',
-      desc: 'Claude Code or another MCP client on this computer can start branches, click and type in them, read errors and write bug reports. It can never approve commands. Needs the tools button, and applies to branches started from now on.'
+      desc: 'Claude Code, Codex, Claude Desktop, Cursor or another MCP client on this computer can start branches, click and type in them, read errors and write bug reports. It can never approve commands. Needs the tools button, and applies to branches started from now on.'
     }
   ]
 
@@ -877,11 +1209,16 @@ export function SettingsDialog({ onClose }: { onClose: () => void }): JSX.Elemen
 
       <section>
         <h3>GitHub access</h3>
-        <div className={saved ? 'status ok' : 'status'}>
-          <b aria-hidden="true">{saved ? '✓' : '○'}</b>
+        <div className={saved ? (rejected ? 'status warn' : 'status ok') : 'status'}>
+          <b aria-hidden="true">{saved ? (rejected ? '!' : '✓') : '○'}</b>
           <span>
             {saved === null ? (
               'Checking…'
+            ) : saved && rejected ? (
+              <>
+                <strong>Token rejected by GitHub</strong> · expired or revoked — public repositories still work, 60
+                requests an hour. Replace it or remove it.
+              </>
             ) : saved ? (
               <>
                 <strong>Token saved</strong> · 5,000 requests an hour, private repositories
@@ -920,6 +1257,44 @@ export function SettingsDialog({ onClose }: { onClose: () => void }): JSX.Elemen
           read-only access to contents, and nothing more. It's stored encrypted for your account, which the applications
           you approve run under too.
         </span>
+        <details className="token-guide">
+          <summary>How do I create a token?</summary>
+          <ol>
+            <li>
+              Sign in to GitHub, then{' '}
+              <button
+                className="link"
+                onClick={() => void window.trymydev.openExternal('https://github.com/settings/personal-access-tokens/new')}
+              >
+                open the new fine-grained token page
+              </button>{' '}
+              (Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token).
+            </li>
+            <li>
+              <strong>Token name</strong>: TryMyDev. <strong>Expiration</strong>: 90 days is fine — you'll paste a new
+              one when it ends.
+            </li>
+            <li>
+              <strong>Resource owner</strong>: your account, or the organization that owns the private repository.
+            </li>
+            <li>
+              <strong>Repository access</strong>: <em>Public repositories</em> if you only test public ones — that alone
+              raises the limit. For a private repository, choose <em>Only select repositories</em> and pick it.
+            </li>
+            <li>
+              <strong>Permissions</strong> (private repositories only): Repository permissions → <em>Contents</em>:
+              Read-only, and <em>Pull requests</em>: Read-only to test pull requests. Leave everything else at No access.
+            </li>
+            <li>
+              Click <strong>Generate token</strong>, copy it (it starts with <code>github_pat_</code>, and GitHub shows
+              it only once), paste it above and click <strong>Save token</strong>.
+            </li>
+          </ol>
+          <p className="small-help">
+            A private repository in an organization may need an owner to approve the token first: GitHub says so on the
+            token's page.
+          </p>
+        </details>
         {status && (
           <p className="message" role="status">
             {status}
@@ -949,29 +1324,14 @@ export function SettingsDialog({ onClose }: { onClose: () => void }): JSX.Elemen
             {item.name === 'agent' && prefs?.agent && (
               <div className="panel">
                 {prefs.agentError && <span>{prefs.agentError}</span>}
-                <span>Connect Claude Code: copy the command, then run it once in a terminal.</span>
-                <div className="row">
-                  <button
-                    className="ghost"
-                    onClick={() =>
-                      void window.trymydev
-                        .copyAgentCommand()
-                        .then(() => {
-                          setCopied(true)
-                          setTimeout(() => setCopied(false), 1500)
-                          setAgentNote('Copied. Run it once in a terminal to add TryMyDev to Claude Code.')
-                        })
-                        .catch((err) => setAgentNote(clean(err)))
-                    }
-                  >
-                    {copied ? '✓ Command copied' : 'Copy the Claude Code command'}
-                  </button>
+                <ExternalAIPanel />
+                <div className="fix">
                   <button
                     className="ghost"
                     onClick={() =>
                       void window.trymydev
                         .renewAgentToken()
-                        .then(() => setAgentNote('New token created — the old one no longer works. The new command is copied: run it again.'))
+                        .then(() => setAgentNote('New token created — the old one no longer works. The Claude Code command is copied; copy the configuration of your other clients again.'))
                         .catch((err) => setAgentNote(clean(err)))
                     }
                   >
@@ -988,6 +1348,30 @@ export function SettingsDialog({ onClose }: { onClose: () => void }): JSX.Elemen
           </section>
         )
       })}
+
+      <section>
+        <h3>About</h3>
+        <div className="switch-row">
+          <div>
+            <strong>TryMyDev {version ?? '…'}</strong>
+            <span>For an issue about TryMyDev: its version, your system and graphics card — no user or computer name.</span>
+          </div>
+          <button
+            className="ghost"
+            onClick={() =>
+              void window.trymydev
+                .copySystemInfo()
+                .then(() => {
+                  setInfoCopied(true)
+                  setTimeout(() => setInfoCopied(false), 1500)
+                })
+                .catch((err) => setStatus(clean(err)))
+            }
+          >
+            {infoCopied ? '✓ Copied' : 'Copy system info'}
+          </button>
+        </div>
+      </section>
     </Modal>
   )
 }

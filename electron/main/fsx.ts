@@ -1,7 +1,17 @@
 import { createHash } from 'crypto'
-import { createReadStream, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs'
-import { chmod, cp, lstat, mkdir, readdir, realpath, rename, rm, symlink, unlink } from 'fs/promises'
-import { dirname, join } from 'path'
+import * as fs from 'original-fs'
+import { dirname, isAbsolute, join, relative } from 'path'
+
+/**
+ * Electron's own `fs` shows an .asar archive as a folder and keeps it open once read: a
+ * recursive delete of a checkout holding Electron (`node_modules/electron/dist/resources/
+ * default_app.asar`) never ended. Everything here goes through `original-fs`, the unpatched
+ * module; the tests, run by Node, get `fs` under that name.
+ */
+const { createReadStream, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } = fs
+const { chmod, copyFile, cp, link, lstat, mkdir, readFile, readlink, realpath, rename, rm, symlink, unlink } = fs.promises
+/** Unpatched, for whoever walks a tree that may hold an archive. */
+export const { readdir, stat } = fs.promises
 
 /**
  * What an antivirus scanning a file just written, or an indexer, answers for a moment.
@@ -50,6 +60,22 @@ export function writeJson(path: string, value: unknown): void {
 }
 
 /** A rename retried while another program still holds a file inside. */
+/**
+ * A hard link to a file an antivirus is scanning fails with a sharing violation for a moment.
+ * Only that is retried: a volume refusing links refuses them every time, and fast.
+ */
+async function linkRetrying(target: string, path: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await link(target, path)
+      return
+    } catch (err) {
+      if (codeOf(err) !== 'EBUSY' || attempt === RETRIES) throw err
+      await new Promise((resolve) => setTimeout(resolve, 100 * attempt))
+    }
+  }
+}
+
 export async function renameRetrying(from: string, to: string): Promise<void> {
   for (let attempt = 1; ; attempt++) {
     try {
@@ -138,6 +164,160 @@ export async function linkDir(link: string, target: string): Promise<void> {
     await removePath(link)
   }
   await symlink(target, link, process.platform === 'win32' ? 'junction' : 'dir')
+}
+
+/**
+ * Copies a tree as hard links: no disk space, and the copy is a real directory — a junction
+ * shows tools such as TypeScript the store's real path, outside the project. Links inside are
+ * re-created; an absolute one pointing inside `fromRoot` (a workspace package) points inside `toRoot`.
+ * Files fall back to a copy where hard links are refused (another volume, FAT).
+ */
+export async function hardlinkTree(from: string, to: string, fromRoot = dirname(from), toRoot = dirname(to)): Promise<void> {
+  const walk = async (src: string, dst: string): Promise<void> => {
+    await mkdir(dst, { recursive: true })
+    const entries = await readdir(src, { withFileTypes: true })
+    await Promise.all(
+      entries.map(async (entry) => {
+        const s = join(src, entry.name)
+        const d = join(dst, entry.name)
+        if (entry.isSymbolicLink()) {
+          let target = await readlink(s)
+          if (isAbsolute(target)) {
+            const inside = relative(fromRoot, target)
+            if (!inside.startsWith('..') && !isAbsolute(inside)) target = join(toRoot, inside)
+          }
+          const isDir = await stat(s).then((info) => info.isDirectory(), () => true)
+          await symlink(target, d, process.platform === 'win32' && isDir ? 'junction' : undefined)
+        } else if (entry.isDirectory()) {
+          await walk(s, d)
+        } else {
+          await link(s, d).catch(() => copyFile(s, d))
+        }
+      })
+    )
+  }
+  await walk(from, to)
+}
+
+/** Files hashed at once: enough to keep a disk busy without exhausting file handles. */
+const DEDUPE_PARALLEL = 4
+/**
+ * Smaller files stay copies. Linking costs the same whatever the size — milliseconds on NTFS —
+ * and in a node_modules tree 92 % of the files are under 16 KB yet hold 9 % of the disk it takes:
+ * sharing them made a fresh install wait minutes for little.
+ */
+export const DEDUPE_MIN_BYTES = 16 * 1024
+/** Read whole below this, streamed above. */
+const DIGEST_IN_ONE_READ = 8 * 1024 ** 2
+
+/** Every regular, non-empty file under `dir`; links are not followed. */
+async function filesOf(dir: string): Promise<string[]> {
+  const files: string[] = []
+  const pending = [dir]
+  while (pending.length > 0) {
+    const current = pending.pop()!
+    const entries = await readdir(current, { withFileTypes: true }).catch(() => [])
+    for (const entry of entries) {
+      const path = join(current, entry.name)
+      if (entry.isDirectory()) pending.push(path)
+      else if (entry.isFile()) files.push(path)
+    }
+  }
+  return files
+}
+
+/**
+ * Every library file of 16 KB or more once on the disk, whatever the project: a file met again, the same byte for
+ * byte, becomes a hard link to the first one met, kept in `store` under its digest. Another
+ * version of a library is another file, kept apart. A shared file a build changed in place no
+ * longer matches its digest: it is set aside — the trees that changed it keep it — and the file
+ * met now takes its place. Best effort: a file that cannot be linked (another volume, NTFS's 1,023
+ * links, held open) stays a copy. Returns the bytes saved.
+ */
+export async function dedupeTree(dir: string, store: string): Promise<number> {
+  const files = await filesOf(dir)
+  const verified = new Set<string>()
+  let saved = 0
+  let next = 0
+  const worker = async (): Promise<void> => {
+    while (next < files.length) {
+      const file = files[next++]
+      try {
+        // Awaited first: `saved += await …` reads `saved` before the wait, and the workers overwrite each other.
+        const bytes = await dedupeFile(file, store, verified)
+        saved += bytes
+      } catch {
+        /* vanished, or held open: it stays as it is */
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: DEDUPE_PARALLEL }, worker))
+  return saved
+}
+
+const quickDigest = async (path: string, size: bigint): Promise<string> =>
+  size < BigInt(DIGEST_IN_ONE_READ) ? createHash('sha256').update(await readFile(path)).digest('hex') : fileDigest(path)
+
+async function dedupeFile(file: string, store: string, verified: Set<string>): Promise<number> {
+  // bigint: an NTFS file id does not fit a number.
+  const info = await lstat(file, { bigint: true })
+  if (!info.isFile() || info.size < BigInt(DEDUPE_MIN_BYTES)) return 0
+  const digest = await quickDigest(file, info.size)
+  // The mode belongs to the file, not to the name: an executable is never shared with a plain copy.
+  const name = process.platform !== 'win32' && (info.mode & 0o111n) !== 0n ? `${digest}-x` : digest
+  const shared = join(store, digest.slice(0, 2), name)
+
+  let existing = await lstat(shared, { bigint: true }).catch(() => undefined)
+  if (existing && existing.ino === info.ino && existing.dev === info.dev) return 0
+  if (existing && !verified.has(name)) {
+    // Unreadable for a moment — an antivirus scanning it — is not changed: it stays, and so does this copy.
+    const current = await quickDigest(shared, existing.size).catch(() => undefined)
+    if (current === undefined) return 0
+    if (current !== digest) {
+      await unlink(shared)
+      existing = undefined
+    } else {
+      verified.add(name)
+    }
+  }
+  if (!existing) {
+    await mkdir(dirname(shared), { recursive: true })
+    try {
+      await linkRetrying(file, shared)
+      verified.add(name)
+      return 0
+    } catch (err) {
+      if (codeOf(err) !== 'EEXIST') return 0
+      // Another tree added it meanwhile: linked to that one below.
+    }
+  }
+
+  const temp = `${file}.tmd-${process.pid}`
+  await linkRetrying(shared, temp)
+  try {
+    // A file just written is often held a moment by an antivirus.
+    await renameRetrying(temp, file)
+  } catch {
+    await unlink(temp).catch(() => undefined)
+    return 0
+  }
+  return Number(info.size)
+}
+
+/** Removes the files of `store` no tree links to any more. Returns the bytes freed. */
+export async function sweepStore(store: string): Promise<number> {
+  let freed = 0
+  for (const file of await filesOf(store)) {
+    try {
+      const info = await lstat(file, { bigint: true })
+      if (info.nlink !== 1n) continue
+      await unlink(file)
+      freed += Number(info.size)
+    } catch {
+      /* linked again meanwhile, or held open */
+    }
+  }
+  return freed
 }
 
 /** Move a directory, falling back to a copy when the stores sit on another volume. */

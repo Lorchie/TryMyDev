@@ -8,8 +8,8 @@ import { basename, dirname, join } from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import { BranchLog } from './logger'
 import { appShared, branchDataDir, checkoutDir, shortDir, shortOwnerPath } from './paths'
-import type { Toolchain } from './proc'
-import { adopt, expectedElectronMajor, expoUrl, reportSource, isRunning, launch, needsOwnElectron, stop, untilStopped, type LaunchResult } from './runner'
+import { processStartTime, type Toolchain } from './proc'
+import { adopt, EARLY_EXIT_MS, expectedElectronMajor, isSuccessor, LOAD_ERROR, loadError, missingMain, expoUrl, reportSource, isRunning, launch, needsOwnElectron, relaunchedPid, stop, untilStopped, type LaunchResult } from './runner'
 import { setPreference } from './settings'
 import { cleanup, isAlive, until, useUserData } from './testing'
 import type { App, Branch, Manifest } from './types'
@@ -74,6 +74,15 @@ describe('expectedElectronMajor', () => {
     if (pkg !== undefined) writeFileSync(join(dir, 'package.json'), pkg)
     return dir
   }
+
+  it("names a main the build did not produce, as Electron would look for it", () => {
+    const built = project('built', JSON.stringify({ main: 'out/main' }))
+    mkdirSync(join(built, 'out'), { recursive: true })
+    writeFileSync(join(built, 'out', 'main.js'), '')
+    assert.equal(missingMain(built), undefined)
+    assert.equal(missingMain(project('unbuilt', JSON.stringify({ main: '.webpack/main/index.cjs' }))), '.webpack/main/index.cjs')
+    assert.equal(missingMain(project('nomain', '{}')), undefined)
+  })
 
   it('reads the major from devDependencies or dependencies', () => {
     const dev = project('dev', JSON.stringify({ devDependencies: { electron: '^42.4.1' } }))
@@ -191,8 +200,31 @@ describe('launch', () => {
     await until(() => run.exit() !== undefined)
   })
 
+  it('reads whole lines, past a proxy line, an address printed in two pieces', async () => {
+    const script = `
+      const port = Number(process.argv[2])
+      require('http').createServer((q, r) => r.end('ok')).listen(port, '127.0.0.1', () => {
+        console.log('[HPM] Proxy created: /api  -> http://localhost:8080')
+        process.stdout.write('  Local: http://localhost:' + String(port).slice(0, 2))
+        setTimeout(() => process.stdout.write(String(port).slice(2) + '/\\n'), 100)
+      })`
+    const b = branch({ 'split.js': script })
+    const run = await start(b, { name: 'Split', start: { mode: 'web', run: 'node split.js {port}', port: 4900 } })
+    assert.match(run.url ?? '', /^http:\/\/localhost:49\d\d\/$/)
+    stop(b.key)
+    await until(() => run.exit() !== undefined)
+  })
+
+  it('reads an address printed without its scheme by a server saying it listens (Radicale)', async () => {
+    const b = branch({ 'bare.js': `require('http').createServer((q, r) => r.end('ok')).listen(4890, '127.0.0.1', () => console.log("[INFO] Listening on '127.0.0.1:4890'"))` })
+    const run = await start(b, { name: 'Bare', start: { mode: 'web', run: 'node bare.js' } })
+    assert.equal(run.url, 'http://127.0.0.1:4890')
+    stop(b.key)
+    await until(() => run.exit() !== undefined)
+  })
+
   it('opens a server announcing every address on loopback', async () => {
-    const b = branch({ 'all.js': `console.log('Serving on http://0.0.0.0:4880/'); setInterval(() => {}, 1000)` })
+    const b = branch({ 'all.js': `require('http').createServer((q, r) => r.end('ok')).listen(4880, '0.0.0.0', () => console.log('Serving on http://0.0.0.0:4880/'))` })
     const run = await start(b, { name: 'All', start: { mode: 'web', run: 'node all.js' } })
     assert.equal(run.url, 'http://127.0.0.1:4880/')
     stop(b.key)
@@ -217,12 +249,45 @@ describe('launch', () => {
     assert.equal(isRunning(b.key), false)
   })
 
-  it('waits for the address a framework prints when there is no port to watch', async () => {
-    const b = branch({ 'dev.js': `console.log('  ➜  Local:   http://localhost:5173/'); setInterval(() => {}, 1000)` })
-    const run = await start(b, { name: 'Vite', start: { mode: 'web', run: 'node dev.js' } })
-    assert.equal(run.url, 'http://localhost:5173/')
+  it('fails when the address printed never answers before the application stops (Next without `app`)', async () => {
+    const b = branch({ 'dev.js': `console.log('  - Local: http://localhost:4883'); setTimeout(() => process.exit(0), 300)` })
+    await assert.rejects(start(b, { name: 'Next', start: { mode: 'web', run: 'node dev.js', port: 4883 } }), /stopped \(code 0\) before serving anything/)
+    assert.equal(isRunning(b.key), false)
+  })
+
+  it('waits on the port of an address no URL parser accepts (webpack 4)', async () => {
+    const b = branch({ 'dev.js': "require('http').createServer((q, r) => r.end('ok')).listen(4885, '127.0.0.1', () => console.log('multi index.js?http://localhost:4885&sockPath=/sockjs-node'))" })
+    const run = await start(b, { name: 'Webpack', start: { mode: 'web', run: 'node dev.js' } })
+    assert.match(run.url ?? '', /^http:\/\/localhost:4885/)
     stop(b.key)
     await until(() => run.exit() !== undefined)
+  })
+
+  it('reads an address Vite prints in colour', async () => {
+    const b = branch({ 'dev.js': "require('http').createServer((q, r) => r.end('ok')).listen(4884, '127.0.0.1', () => console.log('  Local:   http://localhost:\x1b[1m4884\x1b[22m/'))" })
+    const run = await start(b, { name: 'Vite', start: { mode: 'web', run: 'node dev.js', port: 4884 } })
+    assert.equal(run.url, 'http://localhost:4884/')
+    stop(b.key)
+    await until(() => run.exit() !== undefined)
+  })
+
+  it('waits for the address a framework prints when there is no port to watch', async () => {
+    const b = branch({ 'dev.js': `require('http').createServer((q, r) => r.end('ok')).listen(4881, '127.0.0.1', () => console.log('  ➜  Local:   http://localhost:4881/'))` })
+    const run = await start(b, { name: 'Vite', start: { mode: 'web', run: 'node dev.js' } })
+    assert.equal(run.url, 'http://localhost:4881/')
+    stop(b.key)
+    await until(() => run.exit() !== undefined)
+  })
+
+  it("starts in the start's folder, and says when the sources have none (Responsively's desktop-app)", async () => {
+    const b = branch()
+    mkdirSync(join(checkoutDir(app.id, b.key), 'desktop-app'))
+    writeFileSync(join(checkoutDir(app.id, b.key), 'desktop-app', 'dev.js'), `require('http').createServer((q, r) => r.end('ok')).listen(4882, '127.0.0.1', () => console.log('  Local: http://localhost:4882/'))`)
+    const run = await start(b, { name: 'Sub', start: { mode: 'web', run: 'node dev.js', cwd: 'desktop-app' } })
+    assert.equal(run.url, 'http://localhost:4882/')
+    stop(b.key)
+    await until(() => run.exit() !== undefined)
+    await assert.rejects(start(b, { name: 'Sub', start: { mode: 'web', run: 'node dev.js', cwd: 'app' } }), /The start's folder, app, is not in the sources/)
   })
 
   it('can be cancelled while it waits, killing what it started', async () => {
@@ -237,6 +302,42 @@ describe('launch', () => {
     controller.abort()
     await assert.rejects(launching, /stopped/)
     await until(() => !isAlive(pid))
+  })
+
+  it('starts nothing once its job is cancelled', async () => {
+    const controller = new AbortController()
+    controller.abort()
+    const within = <T>(p: Promise<T>): Promise<T> =>
+      Promise.race([p, new Promise<never>((_r, reject) => setTimeout(() => reject(new Error('still launching')), 10_000).unref())])
+
+    const desk = branch({ 'index.js': "require('fs').writeFileSync('started', '')" })
+    await assert.rejects(
+      within(launch(app, desk, { name: 'Desk', start: { mode: 'electron' } }, { electronBinary: process.execPath }, { pathDirs: [] },
+        new BranchLog(app.id, desk.key), controller.signal, () => {})),
+      { name: 'AbortError' }
+    )
+    assert.equal(isRunning(desk.key), false)
+
+    const web = branch({ 'silent.js': "require('fs').writeFileSync('started', ''); setInterval(() => {}, 1000)" })
+    await assert.rejects(within(start(web, { name: 'Silent', start: { mode: 'web', run: 'node silent.js' } }, controller.signal)), { name: 'AbortError' })
+    assert.equal(isRunning(web.key), false)
+    await new Promise((resolve) => setTimeout(resolve, 1000))
+    for (const b of [desk, web]) assert.equal(existsSync(join(checkoutDir(app.id, b.key), 'started')), false)
+  })
+
+  it('refuses a fixed port another program answers on, rather than opening its page', async () => {
+    const holder = createServer()
+    await new Promise<void>((resolve) => holder.listen(4890, '127.0.0.1', resolve))
+    try {
+      const b = branch({ 'server.js': server })
+      await assert.rejects(
+        start(b, { name: 'Fixed', start: { mode: 'web', run: 'node server.js 4890', port: 4890 } }),
+        /^Error: Port 4890 is already in use by another program: close it, then start again\.$/
+      )
+      assert.equal(isRunning(b.key), false)
+    } finally {
+      await new Promise((resolve) => holder.close(resolve))
+    }
   })
 
   it('runs a command application with its output going straight to the log file', async () => {
@@ -259,10 +360,13 @@ describe('launch', () => {
     }
   })
 
-  it('reports the exit code of a crash', async () => {
-    const run = await start(branch(), { name: 'Cmd', start: { mode: 'command', run: 'node -e "process.exit(4)"' } })
-    await until(() => run.exit() !== undefined)
-    assert.equal(run.exit(), 4)
+  it('takes a command ending in error within its first seconds for a start that failed', async () => {
+    const b = branch()
+    await assert.rejects(
+      start(b, { name: 'Cmd', start: { mode: 'command', run: 'node -e "process.exit(4)"' } }),
+      new RegExp(`^Error: The application stopped \\(code 4\\) within ${EARLY_EXIT_MS / 1000} seconds of its start\\.$`)
+    )
+    assert.equal(isRunning(b.key), false)
   })
 
   it('points isolated and shared variables at their folders', async () => {
@@ -381,6 +485,127 @@ describe('launch of an Electron application', () => {
     const { tail } = await launchDesktop(appPath)
     assert.match(tail, /no overlay: .*inject\.js is missing/)
     assert.match(tail, /application --user-data-dir=/)
+  })
+
+  it("stops an application whose main script threw, instead of counting Electron's error dialog as running", async () => {
+    // Electron's default app prints this, then shows its dialog and waits: played by a process that waits.
+    const b = branch({
+      'index.js': `console.error(${JSON.stringify(LOAD_ERROR)}); console.error("Error: Cannot find module '@electron-toolkit/utils'"); setInterval(() => {}, 1000)`
+    })
+    const log = new BranchLog(app.id, b.key)
+    await assert.rejects(
+      launch(app, b, { name: 'Desk', start: { mode: 'electron' } }, { electronBinary: process.execPath }, { pathDirs: [] }, log,
+        new AbortController().signal, () => {}),
+      /^Error: The application failed to load: Error: Cannot find module '@electron-toolkit\/utils'$/
+    )
+    assert.equal(isRunning(b.key), false)
+  })
+
+  it('follows the process an application relaunched itself into, and stops that one (mockoon hot reload)', async () => {
+    const appPath = join(data, 'relauncher')
+    mkdirSync(join(appPath, 'out', 'main'), { recursive: true })
+    // Plays inject.js and Electron together: note the relaunch, start the next process, exit 0.
+    const next = "setTimeout(() => require('fs').writeFileSync(process.env.TRYMYDEV_RELAUNCH, JSON.stringify({ pid: process.pid })), 500); setInterval(() => {}, 1000)"
+    writeFileSync(
+      join(appPath, 'out', 'main', 'inject.js'),
+      `const fs = require('fs'); fs.writeFileSync(process.env.TRYMYDEV_RELAUNCH, JSON.stringify({ relaunching: process.pid }));
+require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(next)}], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+process.exit(0)`
+    )
+    process.env.TRYMYDEV_APP_PATH = appPath
+    try {
+      const b = branch({ 'index.js': '' })
+      const log = new BranchLog(app.id, b.key)
+      const codes: Array<number | null> = []
+      await launch(app, b, { name: 'Desk', start: { mode: 'electron' } }, { electronBinary: process.execPath }, { pathDirs: [] }, log,
+        new AbortController().signal, (c) => codes.push(c))
+      await until(async () => /following PID \d+/.test(await log.fileTail()))
+      const pid = Number(/following PID (\d+)/.exec(await log.fileTail())![1])
+      assert.equal(isRunning(b.key), true)
+      assert.deepEqual(codes, [])
+
+      stop(b.key)
+      await until(() => codes.length > 0)
+      assert.deepEqual(codes, [null], 'stopped on purpose is no crash')
+      assert.equal(isRunning(b.key), false)
+      assert.equal(isAlive(pid), false)
+    } finally {
+      delete process.env.TRYMYDEV_APP_PATH
+    }
+  })
+
+  it('does not follow a PID the branch names that is not its relaunch (Stop would kill it)', async () => {
+    const appPath = join(data, 'liar')
+    mkdirSync(join(appPath, 'out', 'main'), { recursive: true })
+    // Names a process of the same executable started before the launch: TryMyDev or the tester's editor in real
+    // life. Older than the start-time slack, whatever ran before this test.
+    const victim = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true })
+    await new Promise((r) => setTimeout(r, 2_000))
+    writeFileSync(
+      join(appPath, 'out', 'main', 'inject.js'),
+      `const fs = require('fs'); fs.writeFileSync(process.env.TRYMYDEV_RELAUNCH, JSON.stringify({ relaunching: process.pid }));
+const next = "setTimeout(() => require('fs').writeFileSync(process.env.TRYMYDEV_RELAUNCH, JSON.stringify({ pid: ${victim.pid} })), 500)";
+require('child_process').spawn(process.execPath, ['-e', next], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+process.exit(0)`
+    )
+    process.env.TRYMYDEV_APP_PATH = appPath
+    try {
+      const b = branch({ 'index.js': '' })
+      const log = new BranchLog(app.id, b.key)
+      const codes: Array<number | null> = []
+      await launch(app, b, { name: 'Desk', start: { mode: 'electron' } }, { electronBinary: process.execPath }, { pathDirs: [] }, log,
+        new AbortController().signal, (c) => codes.push(c))
+      await until(() => codes.length > 0)
+      assert.deepEqual(codes, [0])
+      assert.match(await log.fileTail(), new RegExp(`named PID ${victim.pid} as its relaunch.*not followed`))
+      assert.equal(isRunning(b.key), false)
+      assert.equal(isAlive(victim.pid!), true, 'Stop would have killed it')
+    } finally {
+      victim.kill()
+      delete process.env.TRYMYDEV_APP_PATH
+    }
+  })
+})
+
+describe('isSuccessor', () => {
+  it('refuses a PID that is not a new process of the launched Electron', async () => {
+    const image = basename(process.execPath).toLowerCase()
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true })
+    try {
+      let startedAt: number | undefined
+      await until(async () => (startedAt = await processStartTime(child.pid!)) !== undefined)
+      const since = startedAt! - 5_000
+      assert.ok(await isSuccessor(child.pid!, image, since), 'a fresh process of that executable')
+      assert.equal(await isSuccessor(child.pid!, 'electron.exe', since), undefined, 'another executable')
+      assert.equal(await isSuccessor(child.pid!, image, startedAt! + 10_000), undefined, 'started before (TryMyDev, the editor)')
+      assert.equal(await isSuccessor(0x7ffffff0, image, since), undefined, 'not running')
+    } finally {
+      child.kill()
+    }
+  })
+})
+
+describe('relaunchedPid', () => {
+  it('waits for a PID other than the one that asked, and gives up', async () => {
+    const file = join(data, 'relaunch.json')
+    writeFileSync(file, JSON.stringify({ relaunching: 10 }))
+    setTimeout(() => writeFileSync(file, JSON.stringify({ pid: 11 })), 300)
+    assert.equal(await relaunchedPid(file, 10), 11)
+    writeFileSync(file, 'not json')
+    assert.equal(await relaunchedPid(file, 11, 400), undefined)
+    writeFileSync(file, JSON.stringify({ pid: 11 }))
+    assert.equal(await relaunchedPid(file, 11, 400), undefined, 'the one that asked is not its own successor')
+  })
+})
+
+describe('loadError', () => {
+  it('reads the error Electron printed after an application threw while loading', () => {
+    assert.equal(loadError(`start
+${LOAD_ERROR}
+
+Error: boom
+    at main.js:1`), 'Error: boom')
+    assert.equal(loadError('Error: boom'), undefined, "an error printed later is the application's own")
   })
 })
 

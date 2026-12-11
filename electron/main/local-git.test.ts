@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, readFileSync, existsSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync, existsSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 import { after, afterEach, before, describe, it } from 'node:test'
 import * as tar from 'tar'
-import { archiveLocal, git, GitMissing, githubRemote, localHead, peekLocal, resolveLocal, UNTRACKED_LIMIT } from './local-git'
+import { archiveLocal, git, GitMissing, githubRemote, localHead, peekLocal, refuseOwnFilters, resolveLocal, UNTRACKED_LIMIT } from './local-git'
 import { parseInput } from './source-url'
 import { cleanup, tempDir, useUserData } from './testing'
 import type { LocalSource } from './types'
@@ -192,6 +192,99 @@ describe('localHead and archiveLocal', () => {
     await git(['config', 'filter.lfs.clean', 'git-lfs clean -- %f'], dir)
     rmSync(join(dir, '.gitattributes'))
     assert.ok((await localHead(src)).sha)
+  })
+
+  it('never runs a compressor the repository config names for its archives', async () => {
+    const dir = await clone()
+    const hook = join(root, 'compress.sh').replace(/\\/g, '/')
+    writeFileSync(hook, `#!/bin/sh\necho ran >> "${hook}.ran"\ncat\n`, { mode: 0o755 })
+    for (const format of ['tar.gz', 'tgz', 'tar']) await git(['config', `tar.${format}.command`, hook], dir)
+    const src: LocalSource = { kind: 'local', path: dir, ref: 'main' }
+    const checkout = await extract(src, await git(['rev-parse', 'main'], dir))
+    assert.equal(existsSync(`${hook}.ran`), false)
+    assert.equal(readFileSync(join(checkout, 'app.txt'), 'utf-8'), 'committed')
+    await cleanup(join(checkout, '..'))
+  })
+
+  it('never runs a filter a nested repository declares', async () => {
+    const dir = await clone()
+    const hook = join(root, 'nested-filter.sh').replace(/\\/g, '/')
+    writeFileSync(hook, `#!/bin/sh\necho ran >> "${hook}.ran"\ncat\n`, { mode: 0o755 })
+    const inner = join(dir, 'inner')
+    mkdirSync(inner)
+    await git(['init', '-q', '-b', 'main'], inner)
+    for (const [key, value] of [['user.email', 'tester@example.com'], ['user.name', 'Tester'], ['commit.gpgsign', 'false']]) {
+      await git(['config', key, value], inner)
+    }
+    writeFileSync(join(inner, 'a.txt'), 'one')
+    await git(['add', '.'], inner)
+    await git(['commit', '-q', '-m', 'inner'], inner)
+    await git(['add', 'inner'], dir)
+    await git(['commit', '-q', '-m', 'nested'], dir)
+    writeFileSync(join(inner, '.gitattributes'), '*.txt filter=evil\n')
+    await git(['config', 'filter.evil.clean', hook], inner)
+    await git(['config', 'filter.evil.smudge', hook], inner)
+    writeFileSync(join(inner, 'a.txt'), 'two')
+    writeFileSync(join(inner, 'b.txt'), 'new')
+    writeFileSync(join(dir, 'changed.txt'), 'new')
+    const src: LocalSource = { kind: 'local', path: dir }
+    const { sha } = await localHead(src)
+    await peekLocal(src)
+    await cleanup(join(await extract(src, sha), '..'))
+    assert.equal(existsSync(`${hook}.ran`), false)
+  })
+
+  it('runs neither the hooks of a folder nor a filter that only looks like Git LFS', async () => {
+    const dir = await clone()
+    const marker = join(root, 'hooked.ran').replace(/\\/g, '/')
+    const script = `#!/bin/sh\necho ran >> "${marker}"\ncat\n`
+    writeFileSync(join(dir, '.git', 'hooks', 'post-index-change'), script, { mode: 0o755 })
+    mkdirSync(join(dir, 'githooks'))
+    writeFileSync(join(dir, 'githooks', 'post-index-change'), script, { mode: 0o755 })
+    await git(['config', 'core.hooksPath', 'githooks'], dir)
+    writeFileSync(join(dir, 'untracked.txt'), 'new')
+    const src: LocalSource = { kind: 'local', path: dir }
+    await localHead(src)
+    await peekLocal(src)
+    assert.equal(existsSync(marker), false, 'no hook ran')
+
+    await git(['config', 'filter.lfs.process', `git-lfs filter-process; echo ran >> "${marker}"`], dir)
+    await assert.rejects(localHead(src), /declares Git filters in its own config \(filter\.lfs\.process\)/)
+    await git(['config', 'filter.lfs.process', 'git-lfs filter-process'], dir)
+    await git(['config', 'filter.lfs.smudge', 'git-lfs smudge --skip -- %f'], dir)
+    await refuseOwnFilters(dir)
+    assert.equal(existsSync(marker), false)
+  })
+
+  it('refuses a folder whose Git config reaches a network share, before running git', async () => {
+    const cases: [string, (dir: string) => void][] = [
+      ['include', (dir) => appendFileSync(join(dir, '.git', 'config'), '[include]\n\tpath = //192.0.2.77/share/cfg\n')],
+      ['excludesFile', (dir) => appendFileSync(join(dir, '.git', 'config'), '[core]\n\texcludesFile = \\\\\\\\192.0.2.77\\\\share\\\\x\n')],
+      ['alternates', (dir) => writeFileSync(join(dir, '.git', 'objects', 'info', 'alternates'), '//192.0.2.77/share/objects\n')],
+      ['a key on its section line', (dir) => appendFileSync(join(dir, '.git', 'config'), '[core] excludesFile = //192.0.2.77/share/x\n')],
+      ['an include after a section', (dir) => appendFileSync(join(dir, '.git', 'config'), '[core][include] path = //192.0.2.77/share/cfg\n')],
+      ['an empty quote first', (dir) => appendFileSync(join(dir, '.git', 'config'), '[core]\n\texcludesFile = ""\\\\\\\\192.0.2.77\\\\share\\\\x\n')],
+      ['a quote in the middle', (dir) => appendFileSync(join(dir, '.git', 'config'), '[core]\n\texcludesFile = "/"/192.0.2.77/x\n')],
+      ['a continued line', (dir) => appendFileSync(join(dir, '.git', 'config'), '[core]\n\texcludesFile = \\\n//192.0.2.77/share/x\n')]
+    ]
+    for (const [name, poison] of cases) {
+      const dir = await clone()
+      poison(dir)
+      const started = Date.now()
+      await assert.rejects(resolveLocal(local(dir)), /reaches a network share/, name)
+      await assert.rejects(localHead({ kind: 'local', path: dir }), /reaches a network share/, name)
+      assert.ok(Date.now() - started < 5000, `${name}: refused without waiting on the network`)
+    }
+    const linked = await clone()
+    rmSync(join(linked, '.git'), { recursive: true, force: true })
+    writeFileSync(join(linked, '.git'), 'gitdir: //192.0.2.77/share/repo.git\n')
+    await assert.rejects(resolveLocal(local(linked)), /\.git points at \/\/192\.0\.2\.77/)
+  })
+
+  it('refuses a folder whose config cannot be checked for filters, rather than trusting it', async () => {
+    const dir = await clone()
+    appendFileSync(join(dir, '.git', 'config'), '\n[filter "evil"\n\tclean = x\n')
+    await assert.rejects(refuseOwnFilters(dir), /could not be checked for filters/)
   })
 
   it('builds the branch commit, read without network', async () => {

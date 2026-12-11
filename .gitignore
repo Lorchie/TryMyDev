@@ -2,3 +2,7 @@ node_modules/
 out/
 dist/
 *.tsbuildinfo
+/tmp/
+
+# Tools that measure TryMyDev on real repositories: not part of the application
+scripts/success-rate/

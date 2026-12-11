@@ -47,7 +47,17 @@ app.on('window-all-closed', () => app.quit())`
 <label>Your name <input id="name"></label>
 <label>Password <input id="secret" type="password"></label>
 <p id="status">Idle</p>
+<label>Format <select id="format"><option>OBJ</option><option>GLB</option><option>STL</option></select></label>
+<p id="chosen">No format</p>
+<button id="help" aria-label="Help">?</button><p id="tip"></p>
+<input type="file" id="file" style="display:none"><p id="picked">No file</p>
+<button id="load" aria-label="Load models">Load</button>
+<a href="second.html">Next page</a>
 <script>
+document.getElementById('format').addEventListener('change', (e) => { document.getElementById('chosen').textContent = 'Format ' + e.target.value })
+document.getElementById('help').addEventListener('mouseenter', () => { document.getElementById('tip').textContent = 'Tooltip shown' })
+document.getElementById('file').addEventListener('change', (e) => { document.getElementById('picked').textContent = 'Picked ' + e.target.files[0].name })
+document.getElementById('load').addEventListener('click', () => fetch('http://127.0.0.1:9/models').catch(() => undefined))
 const status = document.getElementById('status')
 document.getElementById('export').addEventListener('click', () => {
   status.textContent = 'Exported'
@@ -58,6 +68,8 @@ document.getElementById('name').addEventListener('keydown', (e) => {
 })
 </script>`
   )
+  writeFileSync(join(fixture, 'second.html'), '<!doctype html><title>Fixture</title><h1>Second page</h1>')
+  writeFileSync(join(dir, 'chair.png'), 'not really a picture')
   const log = join(dir, 'logs', 'branch.log')
   mkdirSync(join(dir, 'logs'))
   writeFileSync(log, 'server ready\n')
@@ -134,13 +146,58 @@ describe('an agent driving an Electron application', () => {
     assert.equal(Buffer.from(png, 'base64').subarray(1, 4).toString(), 'PNG')
   })
 
+  it('chooses an option of a list from the keyboard', async () => {
+    const { text } = await driver.snapshot()
+    const { chosen } = await driver.select(refOf(text, /combobox "Format"/), 'stl')
+    assert.equal(chosen, 'STL')
+    assert.match((await driver.snapshot()).text, /Format STL/)
+  })
+
+  it('hovers an element without clicking it', async () => {
+    const { text } = await driver.snapshot()
+    await driver.hover(refOf(text, /button "Help"/))
+    assert.match((await driver.snapshot()).text, /Tooltip shown/)
+  })
+
+  it("gives a file to the page's hidden file field", async () => {
+    await driver.upload([join(dir, 'chair.png')], undefined)
+    assert.match((await driver.snapshot()).text, /Picked chair\.png/)
+  })
+
+  it('journals a request that failed', async () => {
+    const { text } = await driver.snapshot()
+    await driver.click(refOf(text, /button "Load models"/))
+    let found = false
+    for (let i = 0; i < 20 && !found; i++) {
+      found = (await driver.journal()).errors.some((e) => /Network: GET http:\/\/127\.0\.0\.1:9\/models failed/.test(e.text))
+      if (!found) await new Promise((resolve) => setTimeout(resolve, 250))
+    }
+    assert.ok(found, JSON.stringify((await driver.journal()).errors))
+  })
+
+  it('goes back to the page it came from', async () => {
+    const { text } = await driver.snapshot()
+    await driver.click(refOf(text, /link "Next page"/))
+    assert.equal(await driver.waitFor('Second page', 10), true)
+    await driver.navigate('back')
+    assert.equal(await driver.waitFor('Mesh tools', 10), true)
+  })
+
+  it('hands over what a test report needs', async () => {
+    const data = await driver.reportData()
+    assert.equal(data.label, 'Fixture · main')
+    assert.ok(data.environment.length > 0)
+    assert.deepEqual(data.log, ['server ready'])
+  })
+
   it('writes a report beside the branch log', async () => {
     const path = await driver.report('Export shows an error in the console', true)
     assert.equal(join(path, '..'), join(dir, 'logs', 'reports'))
     assert.ok(existsSync(path))
-    const zip = readFileSync(path).toString('latin1')
-    assert.match(zip, /report\.md/)
-    assert.match(zip, /screenshot\.png/)
-    assert.match(zip, /logs\.txt/)
+    assert.match(path, /\.html$/)
+    const html = readFileSync(path, 'utf-8')
+    assert.match(html, /Export shows an error in the console/)
+    assert.match(html, /<img src="data:image\/png;base64,/)
+    assert.match(html, /server ready/)
   })
 })

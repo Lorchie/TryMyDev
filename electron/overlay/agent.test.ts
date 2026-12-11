@@ -1,16 +1,15 @@
 import assert from 'node:assert/strict'
 import { BrowserWindow } from 'electron'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { createConnection } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, describe, it } from 'node:test'
-import { AgentTarget, connectAgent } from './agent'
+import { AgentTarget } from './agent'
 import { Journal } from './journal'
-import { pipeChannel } from '../main/link'
 
 interface StubDebugger {
   attached: boolean
+  emit: (method: string, params: unknown) => void
   sent: Array<{ method: string; params: unknown }>
   answer: (method: string, params: unknown) => unknown
 }
@@ -47,17 +46,37 @@ describe('AgentTarget', () => {
     await assert.rejects(target.handle({ op: 'cdp', window: window.id, method: 'DOM.enable' }), /it was closed/)
   })
 
-  it('attaches the debugger once, and keeps a page running behind other windows', async () => {
+  it('attaches the debugger once, as the window is watched, and keeps a page running behind other windows', async () => {
     const { target, window } = setUp()
+    assert.equal(window.webContents.debugger.attached, true)
+    assert.equal(window.webContents.throttling, false)
     window.webContents.debugger.answer = (method) => (method === 'Page.captureScreenshot' ? { data: 'UE5H' } : {})
     assert.deepEqual(await target.handle({ op: 'cdp', window: window.id, method: 'Page.captureScreenshot' }), { data: 'UE5H' })
     await target.handle({ op: 'cdp', window: window.id, method: 'DOM.enable' })
-    assert.equal(window.webContents.debugger.attached, true)
-    assert.equal(window.webContents.throttling, false)
     assert.deepEqual(
       window.webContents.debugger.sent.map((s) => s.method),
-      ['Page.captureScreenshot', 'DOM.enable']
+      ['Network.enable', 'Page.captureScreenshot', 'DOM.enable']
     )
+  })
+
+  it('journals the requests that failed, masked, and nothing for the others', async () => {
+    const { target, window } = setUp()
+    const d = window.webContents.debugger
+    const sent = (id: string, url: string, type: string): void =>
+      d.emit('Network.requestWillBeSent', { requestId: id, type, request: { method: 'POST', url } })
+    sent('1', 'http://127.0.0.1:8765/api/generate?token=abc123', 'Fetch')
+    d.emit('Network.responseReceived', { requestId: '1', type: 'Fetch', response: { status: 500, statusText: 'Internal Server Error' } })
+    sent('2', 'http://127.0.0.1:8765/api/ok', 'Fetch')
+    d.emit('Network.responseReceived', { requestId: '2', type: 'Fetch', response: { status: 200 } })
+    sent('3', 'http://127.0.0.1:8765/api/models', 'XHR')
+    d.emit('Network.loadingFailed', { requestId: '3', errorText: 'net::ERR_CONNECTION_REFUSED' })
+    sent('4', 'http://127.0.0.1:8765/api/aborted', 'Fetch')
+    d.emit('Network.loadingFailed', { requestId: '4', errorText: 'net::ERR_ABORTED', canceled: true })
+    const journal = (await target.handle({ op: 'journal' })) as { errors: Array<{ text: string }> }
+    const texts = journal.errors.map((e) => e.text)
+    assert.equal(texts.length, 2, texts.join(' | '))
+    assert.ok(texts.some((t) => /POST http:\/\/127\.0\.0\.1:8765\/api\/generate.* → 500 Internal Server Error/.test(t) && !/abc123/.test(t)))
+    assert.ok(texts.some((t) => /api\/models failed: net::ERR_CONNECTION_REFUSED/.test(t)))
   })
 
   it('refuses a command that would run script in the page', async () => {
@@ -65,7 +84,7 @@ describe('AgentTarget', () => {
     for (const method of ['Runtime.evaluate', 'Runtime.callFunctionOn', 'Page.navigate', 'Debugger.enable']) {
       await assert.rejects(target.handle({ op: 'cdp', window: window.id, method }), /is not a command an agent may send/)
     }
-    assert.equal(window.webContents.debugger.sent.length, 0)
+    assert.deepEqual(window.webContents.debugger.sent.map((s) => s.method), ['Network.enable'])
   })
 
   it('writes the report beside the branch log, with the description masked', async () => {
@@ -78,76 +97,15 @@ describe('AgentTarget', () => {
       screenshot: true
     })) as string
     assert.equal(join(path, '..'), join(dir, 'logs', 'reports'))
-    assert.match(path, /bug-report-modly-dev-\d{8}-\d{6}\.zip$/)
+    assert.match(path, /bug-report-modly-dev-\d{8}-\d{6}\.html$/)
     assert.ok(existsSync(path))
-    const zip = readFileSync(path).toString('latin1')
-    assert.match(zip, /report\.md/)
-    assert.match(zip, /screenshot\.png/)
-    assert.doesNotMatch(zip, /Jerome/)
+    const html = readFileSync(path, 'utf-8')
+    assert.match(html, /Import fails for/)
+    assert.match(html, /<img src="data:image\/png;base64,/)
+    assert.doesNotMatch(html, /Jerome/)
   })
 
   it('refuses an unknown request', async () => {
     await assert.rejects(setUp().target.handle({ op: 'eval' } as never), /Unknown request: eval/)
   })
 })
-
-describe('the pipe between TryMyDev and an application', () => {
-  it('carries requests to the application and its answers back', async () => {
-    const { target, window } = setUp()
-    const { info, channel } = pipeChannel()
-    try {
-      connectAgent(info, target, () => undefined)
-      assert.deepEqual(await channel.request({ op: 'windows' }), [{ id: window.id, title: 'Modly', focused: true }])
-      await assert.rejects(channel.request({ op: 'cdp', window: window.id, method: 'Runtime.evaluate' }), /not a command an agent may send/)
-    } finally {
-      channel.close()
-    }
-  })
-
-  it('disconnects a program that does not know the secret', async () => {
-    const { target } = setUp()
-    const { info, channel } = pipeChannel()
-    const logged: string[] = []
-    try {
-      connectAgent({ pipe: info.pipe, secret: 'guessed' }, target, (m) => logged.push(m))
-      await assert.rejects(
-        Promise.race([
-          channel.request({ op: 'windows' }),
-          new Promise((_resolve, reject) => setTimeout(() => reject(new Error('still waiting for the real application')), 1500))
-        ]),
-        /still waiting for the real application/
-      )
-    } finally {
-      channel.close()
-    }
-  })
-
-  it('disconnects a program that sends more than a secret without a line break', async () => {
-    const { info, channel } = pipeChannel()
-    try {
-      const closed = await new Promise<boolean>((resolve) => {
-        const socket = createConnection(info.pipe)
-        socket.on('connect', () => socket.write('x'.repeat(4096)))
-        socket.on('close', () => resolve(true))
-        socket.on('error', () => undefined)
-        setTimeout(() => {
-          socket.destroy()
-          resolve(false)
-        }, 1500)
-      })
-      assert.equal(closed, true)
-    } finally {
-      channel.close()
-    }
-  })
-
-  it('fails the waiting requests once the application is gone', async () => {
-    const { target } = setUp()
-    const { info, channel } = pipeChannel()
-    connectAgent(info, target, () => undefined)
-    await channel.request({ op: 'journal' })
-    channel.close()
-    await assert.rejects(channel.request({ op: 'windows' }), /no longer connected/)
-  })
-})
-

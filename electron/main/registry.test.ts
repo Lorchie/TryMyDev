@@ -189,6 +189,25 @@ describe('isApproved', () => {
     assert.deepEqual(registry.approvedCommands(saved, { ...upstream, owner: 'fork' }), ['curl evil'])
   })
 
+  it("trusts someone else's code with the install files it was approved with, and replaces that approval", () => {
+    const app = registry.addApp('owner/forked')
+    const fork = { kind: 'github' as const, owner: 'fork', repo: 'forked', ref: 'main' }
+    registry.approveApp(app.id, 'h', fork, ['npm install'], 'files-1')
+    let saved = registry.getApp(app.id)
+    assert.equal(registry.isApproved(saved, 'h', fork, 'files-1'), true)
+    assert.equal(registry.isApproved(saved, 'h', fork, 'files-2'), false, 'a new postinstall asks again')
+    assert.equal(registry.installChanged(saved, 'h', fork, 'files-2'), true)
+    assert.equal(registry.installChanged(saved, 'other', fork, 'files-2'), false, 'a new manifest is no install change')
+
+    registry.approveApp(app.id, 'h', fork, ['npm install'], 'files-2')
+    saved = registry.getApp(app.id)
+    assert.equal(saved.approvals?.length, 1)
+    assert.equal(registry.isApproved(saved, 'h', fork, 'files-2'), true)
+
+    const legacy = { ...saved, approvals: [{ hash: 'h', source: 'fork/forked' }] }
+    assert.equal(registry.isApproved(legacy, 'h', fork, 'files-2'), false, 'approved before install files were recorded')
+  })
+
   it('reads the approvals of earlier versions as given for the upstream repository only', () => {
     const legacy = { id: 'lightningpixel-modly', name: 'Modly', repo: 'lightningpixel/modly', approvedHashes: ['h'], addedAt: '' }
     assert.equal(registry.isApproved(legacy, 'h', modly), true)

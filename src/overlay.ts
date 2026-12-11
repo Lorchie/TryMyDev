@@ -1,7 +1,9 @@
 import './overlay.css'
-import type { OverlayAnchor } from './env'
+import type { OverlayAnchor, PullView } from './env'
+import { renderPullText } from './pull-view'
+import { checklist, parsePullText } from '../electron/overlay/pull-text'
 
-type View = 'button' | 'menu' | 'report' | 'saved'
+type View = 'button' | 'menu' | 'pull' | 'report' | 'saved'
 
 interface Tool {
   label: string
@@ -19,6 +21,7 @@ const byId = <T extends HTMLElement>(id: string): T => document.getElementById(i
 const toggle = byId<HTMLButtonElement>('toggle')
 const cards: Record<Exclude<View, 'button'>, HTMLElement> = {
   menu: byId('menu'),
+  pull: byId('pull'),
   report: byId('report'),
   saved: byId('saved')
 }
@@ -137,12 +140,61 @@ save.addEventListener('click', async () => {
 
 byId('show').addEventListener('click', () => void window.overlay.report.show())
 
+// ── Pull request ────────────────────────────────────────────────────────────────
+
+const pullText = byId<HTMLElement>('pull-text')
+const pullError = byId<HTMLParagraphElement>('pull-error')
+let pull: PullView | null = null
+
+function pullProgress(file: PullView): string {
+  const tasks = checklist(parsePullText(file.body), file.checks)
+  const done = tasks.filter((task) => task.done).length
+  return tasks.length > 0 ? `${done}/${tasks.length} checked` : ''
+}
+
+function drawPull(): void {
+  if (!pull) return
+  const file = pull
+  byId('pull-title').textContent = file.title
+  byId('pull-sub').textContent = [`#${file.number}`, file.author ? `by ${file.author}` : '', pullProgress(file)].filter(Boolean).join(' · ')
+  renderPullText(pullText, file.body, file.checks, {
+    check: (key, done) => {
+      pullError.hidden = true
+      window.overlay.pull
+        .check(key, done)
+        .then((next) => {
+          pull = next
+          byId('pull-sub').textContent = [`#${next.number}`, next.author ? `by ${next.author}` : '', pullProgress(next)].filter(Boolean).join(' · ')
+        })
+        .catch((err: unknown) => {
+          pullError.textContent = `Not saved: ${messageOf(err)}`
+          pullError.hidden = false
+          fit()
+        })
+    },
+    open: (url) => void window.overlay.pull.open(url)
+  })
+}
+
+/** Read again each time: TryMyDev's window may have ticked a box since. */
+async function showPull(): Promise<void> {
+  pull = (await window.overlay.pull.get().catch(() => null)) ?? pull
+  pullError.hidden = true
+  drawPull()
+  show('pull')
+}
+
+byId('pull-back').addEventListener('click', () => show('menu'))
+byId('pull-open').addEventListener('click', () => {
+  if (pull) void window.overlay.pull.open(pull.url)
+})
+
 // ── Menu ────────────────────────────────────────────────────────────────────────
 
 /** The tester's tools, in the order shown. */
 const TOOLS: Tool[] = [{ label: 'Report a bug', hint: 'Adds a screenshot, your recent steps and the errors.', run: () => void startReport() }]
 
-for (const tool of TOOLS) {
+function addTool(tool: Tool, first = false): void {
   const button = document.createElement('button')
   button.type = 'button'
   button.className = 'tool'
@@ -153,14 +205,23 @@ for (const tool of TOOLS) {
     button.append(hint)
   }
   button.addEventListener('click', tool.run)
-  byId('tools').append(button)
+  if (first) byId('tools').prepend(button)
+  else byId('tools').append(button)
 }
+
+for (const tool of TOOLS) addTool(tool)
+
+void window.overlay.pull.get().then((file) => {
+  if (!file) return
+  pull = file
+  addTool({ label: `Pull request #${file.number}`, hint: 'What it changes, and what to test.', run: () => void showPull() }, true)
+}).catch(() => undefined)
 
 for (const close of document.querySelectorAll('[data-close]')) close.addEventListener('click', () => show('button'))
 
 document.addEventListener('keydown', (event) => {
   // Escape does not throw away a description being written.
-  if (event.key === 'Escape' && (view === 'menu' || view === 'saved')) show('button')
+  if (event.key === 'Escape' && (view === 'menu' || view === 'pull' || view === 'saved')) show('button')
 })
 // A click back in the application closes the menu; a report stays open while the tester looks.
 window.addEventListener('blur', () => {

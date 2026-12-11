@@ -11,6 +11,7 @@ import {
   PRODUCT,
   type App,
   type Approval,
+  type Fallback,
   type Manifest,
   type Source,
   type StartSpec,
@@ -31,7 +32,7 @@ import {
 export function resolveManifest(checkout: string, app: App, src: Source): Manifest {
   const fromRepo = readRepoManifest(checkout)
   if (fromRepo) return { ...fromRepo, source: 'repository' }
-  if (app.manifest) return { ...app.manifest, source: 'provided' }
+  if (app.manifest) return { ...app.manifest, source: app.manifestBy === 'agent' ? 'proposed' : 'provided' }
 
   const repo = app.repo ?? githubRepo(src)
   const builtin = repo ? builtinFor(repo) : undefined
@@ -68,38 +69,21 @@ export function validate(text: string, origin: string): Manifest {
     throw new Error(`${origin}: "start" is required (mode ${MODES.join(', ')}).`)
   }
   for (const [index, start] of starts.entries()) {
-    const where = Array.isArray(m.start) ? `start[${index}]` : 'start'
-    if (!start || typeof start !== 'object') throw new Error(`${origin}: "${where}" must be an object.`)
-    const mode = (start as { mode?: string }).mode
-    if (!MODES.includes(mode ?? '')) {
-      throw new Error(`${origin}: "${where}.mode" must be ${MODES.join(', ')}.`)
-    }
-    if (mode !== 'electron' && mode !== 'android' && typeof (start as { run?: string }).run !== 'string') {
-      throw new Error(`${origin}: "${where}.run" is required for mode ${mode}.`)
-    }
-    if (mode === 'android') {
-      const android = start as { apk?: unknown; package?: unknown; artifact?: unknown }
-      if (android.apk !== undefined) inside(android.apk, `${origin}: "${where}.apk"`)
-      if (android.package !== undefined && (typeof android.package !== 'string' || !ANDROID_ID.test(android.package))) {
-        throw new Error(`${origin}: "${where}.package" must be an application id, such as com.example.app.`)
-      }
-      if (android.artifact !== undefined && (typeof android.artifact !== 'string' || android.artifact.trim() === '')) {
-        throw new Error(`${origin}: "${where}.artifact" must name a GitHub Actions artifact.`)
-      }
-    }
-    condition((start as { when?: unknown }).when, `${origin}: "${where}" when`)
+    checkStart(start, `${origin}: "${Array.isArray(m.start) ? `start[${index}]` : 'start'}`)
+    condition((start as { when?: unknown }).when, `${origin}: "${Array.isArray(m.start) ? `start[${index}]` : 'start'}" when`)
   }
-  for (const [field, steps] of [
-    ['install', m.install],
-    ['build', m.build]
-  ] as const) {
-    if (steps && !Array.isArray(steps)) throw new Error(`${origin}: "${field}" must be a list.`)
-    for (const step of steps ?? []) {
-      if (typeof (step as Step).run !== 'string') {
-        throw new Error(`${origin}: every "${field}" entry needs a "run" string.`)
+  checkSteps(m.install, origin, 'install')
+  checkSteps(m.build, origin, 'build')
+  if (m.fallbacks !== undefined) {
+    if (!Array.isArray(m.fallbacks)) throw new Error(`${origin}: "fallbacks" must be a list.`)
+    for (const [index, fallback] of m.fallbacks.entries()) {
+      const where = `${origin}: "fallbacks[${index}]`
+      if (!fallback || typeof fallback !== 'object') throw new Error(`${where}" must be an object.`)
+      checkStart(fallback.start, `${where}.start`)
+      if ((fallback.start as { when?: unknown }).when !== undefined) {
+        throw new Error(`${where}.start" takes no "when": a fallback is one start for every machine.`)
       }
-      if ((step as Step).cwd !== undefined) inside((step as Step).cwd, `${origin}: "${field}" cwd`)
-      condition((step as Step).when, `${origin}: "${field}" when`)
+      checkSteps(fallback.build, origin, `fallbacks[${index}].build`)
     }
   }
   if (m.share !== undefined) {
@@ -185,6 +169,51 @@ export function validate(text: string, origin: string): Manifest {
     throw new Error(`${origin}: "repo" must look like owner/name.`)
   }
   return m as Manifest
+}
+
+/** A manifest as a developer commits it: `$schema` first, so editors complete and check it. */
+export function committable(text: string): string {
+  const { $schema: _, ...rest } = JSON.parse(text) as Record<string, unknown>
+  return `${JSON.stringify({ $schema: PRODUCT.manifestSchema, ...rest }, null, 2)}\n`
+}
+
+/** `where` is the field's quoted name, still open: `origin: "start`. */
+function checkStart(start: unknown, where: string): void {
+  if (!start || typeof start !== 'object') throw new Error(`${where}" must be an object.`)
+  const mode = (start as { mode?: string }).mode
+  if (!MODES.includes(mode ?? '')) {
+    throw new Error(`${where}.mode" must be ${MODES.join(', ')}.`)
+  }
+  if (mode !== 'electron' && mode !== 'android' && typeof (start as { run?: string }).run !== 'string') {
+    throw new Error(`${where}.run" is required for mode ${mode}.`)
+  }
+  const cwd = (start as { cwd?: unknown }).cwd
+  if (cwd !== undefined) {
+    if (mode !== 'electron' && mode !== 'web' && mode !== 'command') throw new Error(`${where}.cwd" is for electron, web and command starts.`)
+    inside(cwd, `${where}.cwd"`)
+  }
+  if (mode === 'android') {
+    const android = start as { apk?: unknown; package?: unknown; artifact?: unknown }
+    if (android.apk !== undefined) inside(android.apk, `${where}.apk"`)
+    if (android.package !== undefined && (typeof android.package !== 'string' || !ANDROID_ID.test(android.package))) {
+      throw new Error(`${where}.package" must be an application id, such as com.example.app.`)
+    }
+    if (android.artifact !== undefined && (typeof android.artifact !== 'string' || android.artifact.trim() === '')) {
+      throw new Error(`${where}.artifact" must name a GitHub Actions artifact.`)
+    }
+  }
+}
+
+function checkSteps(steps: unknown, origin: string, field: string): void {
+  if (steps === undefined) return
+  if (!Array.isArray(steps)) throw new Error(`${origin}: "${field}" must be a list.`)
+  for (const step of steps) {
+    if (typeof (step as Step)?.run !== 'string') {
+      throw new Error(`${origin}: every "${field}" entry needs a "run" string.`)
+    }
+    if ((step as Step).cwd !== undefined) inside((step as Step).cwd, `${origin}: "${field}" cwd`)
+    condition((step as Step).when, `${origin}: "${field}" when`)
+  }
 }
 
 /**
@@ -275,10 +304,25 @@ export function startFor(m: Manifest): StartSpec {
   return start
 }
 
+/**
+ * Every way to build and start on this machine, in the order they are tried: the manifest's own
+ * build and start first, then its fallbacks.
+ */
+export function waysOf(m: Manifest): Fallback[] {
+  return [{ build: m.build, start: startFor(m) }, ...(m.fallbacks ?? [])]
+}
+
+/** The manifest as one way runs it: that way's build and start, and nothing to fall back to. */
+export function wayOf(m: Manifest, way: number): Manifest {
+  const chosen = waysOf(m)[way] ?? waysOf(m)[0]
+  const { fallbacks: _, ...rest } = m
+  return way === 0 ? rest : { ...rest, build: chosen.build, start: chosen.start }
+}
+
 export type RuntimeKind = 'node' | 'python' | 'java' | 'android' | 'flutter'
 
 const TOOLS: Record<Exclude<RuntimeKind, 'java' | 'android'>, RegExp> = {
-  node: /^(npm|npx|node|electron)\b/,
+  node: /^(npm|npx|node|electron|pnpm|pnpx|yarn)\b/,
   python: /^(pip|pip3|python|python3|uv)\b/,
   flutter: /^(flutter|dart)\b/
 }
@@ -290,10 +334,10 @@ const GRADLE = /^(\.[\\/])?gradlew(\.bat)?\b/
  * Android SDK comes with Gradle and Flutter, the JDK with the SDK.
  */
 export function wants(m: Manifest, kind: RuntimeKind): boolean {
-  const start = startFor(m)
-  const lines = [...stepsFor(m.install), ...stepsFor(m.build)]
+  const ways = waysOf(m)
+  const lines = [...stepsFor(m.install), ...ways.flatMap((way) => stepsFor(way.build))]
     .map((s) => s.run)
-    .concat(start.mode === 'electron' ? 'electron' : start.mode === 'android' ? [] : start.run)
+    .concat(ways.flatMap(({ start }) => (start.mode === 'electron' ? 'electron' : start.mode === 'android' ? [] : start.run)))
   if (kind === 'android') return wants(m, 'flutter') || lines.some((line) => GRADLE.test(line))
   if (kind === 'java') return m.runtime?.java !== undefined || wants(m, 'android')
   if (m.runtime?.[kind] !== undefined) return true
@@ -301,7 +345,7 @@ export function wants(m: Manifest, kind: RuntimeKind): boolean {
 }
 
 /** What an `android` start needs at launch, besides what builds the APK: adb, and a device. */
-export const startsOnAndroid = (m: Manifest): boolean => startFor(m).mode === 'android'
+export const startsOnAndroid = (m: Manifest): boolean => waysOf(m).some((way) => way.start.mode === 'android')
 
 /** Identity of a manifest's *behaviour*: what would run, not how it is formatted. */
 export function manifestHash(m: Manifest): string {
@@ -316,27 +360,68 @@ export function manifestHash(m: Manifest): string {
       runtime: m.runtime ?? {},
       // Only when present: approvals given before seeds existed stay valid.
       ...(m.seed ? { seed: m.seed } : {}),
-      ...(m.folders ? { folders: m.folders } : {})
+      ...(m.folders ? { folders: m.folders } : {}),
+      ...(m.fallbacks ? { fallbacks: m.fallbacks } : {})
     })
   )
 }
 
-/** The commands that run on this machine, in order. */
+interface Line {
+  text: string
+  /** The line starts the application rather than installing or building it. */
+  start?: boolean
+}
+
+const stepLine = (s: Step): string => (s.cwd ? `${s.run}    (in ${s.cwd})` : s.run)
+
+/**
+ * The lines that run on this machine, in order, then each fallback's: its build when it differs from
+ * the manifest's, and its start — said to come without the build when it skips one.
+ */
+function linesOf(m: Manifest): Line[] {
+  const [first, ...fallbacks] = waysOf(m)
+  const build = JSON.stringify(stepsFor(first.build))
+  const lines: Line[] = [...stepsFor(m.install), ...stepsFor(first.build)].map((s) => ({ text: stepLine(s) }))
+  lines.push({ text: launchLine(first.start), start: true })
+  for (const way of fallbacks) {
+    const steps = stepsFor(way.build)
+    const own = JSON.stringify(steps) !== build
+    if (own) lines.push(...steps.map((s) => ({ text: stepLine(s) })))
+    const skips = own && steps.length === 0 && build !== '[]'
+    lines.push({ text: `${launchLine(way.start)}${skips ? '    (without the build)' : ''}`, start: true })
+  }
+  return lines
+}
+
+/** The commands that run on this machine, in order, fallbacks last. */
 export function commandsOf(m: Manifest): string[] {
-  const start = startFor(m)
-  const steps = [...stepsFor(m.install), ...stepsFor(m.build)].map((s) =>
-    s.cwd ? `${s.run}    (in ${s.cwd})` : s.run
-  )
-  return [...steps, launchLine(start)]
+  return linesOf(m).map((line) => line.text)
+}
+
+/** The lines of `commandsOf` that start the application. */
+export function startLines(m: Manifest): string[] {
+  return linesOf(m).flatMap((line) => (line.start ? [line.text] : []))
+}
+
+/** Where the fallbacks begin in `commandsOf`, when there are any. */
+function fallbackFrom(m: Manifest): number | undefined {
+  if (!m.fallbacks?.length) return undefined
+  return linesOf(m).findIndex((line) => line.start) + 1
 }
 
 function launchLine(start: StartSpec): string {
-  if (start.mode === 'electron') return 'launch the Electron application'
+  const at = 'cwd' in start && start.cwd ? `    (in ${start.cwd})` : ''
+  if (start.mode === 'electron') return `launch the Electron application${at}`
   if (start.mode === 'android') {
     const from = start.artifact ? `the "${start.artifact}" artifact of GitHub Actions, else ${start.apk ?? 'the APK built'}` : (start.apk ?? 'the APK built')
     return `install ${from} on an Android phone or emulator and open it`
   }
-  return start.run
+  return `${start.run}${at}`
+}
+
+/** The folder an application starts in: the checkout, or the start's `cwd` inside it. */
+export function startDir(checkout: string, start: StartSpec): string {
+  return 'cwd' in start && start.cwd ? join(checkout, start.cwd) : checkout
 }
 
 /** Everything besides commands that changes the disk or what the commands see. */
@@ -360,6 +445,11 @@ function settingsOf(m: Manifest): string[] {
     ),
     ...Object.entries(m.env ?? {}).map(([name, value]) => `environment: ${name}=${value}`)
   ]
+}
+
+/** Code from another GitHub repository than the application's own: a fork, a stranger's pull request. */
+export function isForeign(app: App, src: Source): boolean {
+  return src.kind !== 'local' && app.repo !== undefined && app.repo.toLowerCase() !== sourceName(src).toLowerCase()
 }
 
 /**
@@ -391,11 +481,17 @@ export function approvalOf(
   if (android) {
     downloads.push(`Approving accepts the Android Software Development Kit License Agreement for you: ${LICENCE_URL}`)
   }
-  if (startFor(m).mode === 'expo') {
+  if (waysOf(m).some((way) => way.start.mode === 'expo')) {
     downloads.push('Expo Go on the phone (Play Store or App Store) — not installed by TryMyDev')
     warnings = [
       ...warnings,
       'While it runs, the Expo dev server — and the project\'s code it serves — can be reached by every device on this network, not only your phone. Use a network you trust, not a public Wi-Fi.'
+    ]
+  }
+  if (m.source === 'proposed') {
+    warnings = [
+      ...warnings,
+      "An AI client wrote these commands, after reading the project's files and logs — text anyone can write. Approve only commands you would run yourself."
     ]
   }
   const local = src.kind === 'local'
@@ -408,10 +504,11 @@ export function approvalOf(
     repo,
     ...(local ? { local } : {}),
     upstream: app.repo,
-    foreign: !local && app.repo !== undefined && app.repo.toLowerCase() !== repo.toLowerCase(),
+    foreign: isForeign(app, src),
     manifestHash: manifestHash(m),
     source: m.source,
     commands,
+    ...(m.fallbacks?.length ? { fallbackFrom: fallbackFrom(m) } : {}),
     settings: settingsOf(m),
     downloads,
     warnings,

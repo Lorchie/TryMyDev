@@ -55,6 +55,14 @@ class WebContents {
         this.debugger.attached = true
       },
       isAttached: () => this.debugger.attached,
+      /** The protocol's events: `emit` plays one. */
+      listeners: [],
+      on: (event, listener) => {
+        if (event === 'message') this.debugger.listeners.push(listener)
+      },
+      emit: (method, params) => {
+        for (const listener of this.debugger.listeners) listener({}, method, params)
+      },
       sendCommand: (method, params) => {
         this.debugger.sent.push({ method, params })
         try {
@@ -236,6 +244,10 @@ export const shell = {
   shown: [],
   showItemInFolder(path) {
     shell.shown.push(path)
+  },
+  openPath(path) {
+    shell.shown.push(path)
+    return Promise.resolve('')
   },
   openExternal(url) {
     shell.opened.push(url)

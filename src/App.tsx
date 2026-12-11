@@ -8,6 +8,7 @@ import {
   clean,
   ConfirmDialog,
   ErrorDialog,
+  ManifestDialog,
   ExpoPanel,
   LocalFolderButton,
   PHASES,
@@ -19,6 +20,7 @@ import {
 import type { AppView, Approval, BranchView, FolderView, JobError, JobEvent } from './env'
 import { Mark } from './Mark'
 import { ShortcutButton } from './ShortcutButton'
+import { PullPanel } from './PullPanel'
 
 interface StepProgress {
   step: string
@@ -43,19 +45,55 @@ interface Notification {
   body: string
 }
 
+interface PendingApproval {
+  key: string
+  approval: Approval
+  /** Keys the dialog: a different approval is a new dialog, never new text in the open one. */
+  id: number
+  /** It took the place of another approval of the same branch while that one was open. */
+  replaced?: boolean
+}
+
+let approvalIds = 0
+
+/**
+ * Approvals wait in line. A newer one for a branch already waiting takes its place; for the
+ * branch on screen it shows as a new dialog, marked, and the same one again changes nothing.
+ * Compared whole: a fork's install files can change under the same manifest hash.
+ */
+function queueApproval(queue: PendingApproval[], next: { key: string; approval: Approval }): PendingApproval[] {
+  const at = queue.findIndex((entry) => entry.key === next.key)
+  const entry = { ...next, id: ++approvalIds }
+  if (at === -1) return [...queue, entry]
+  if (JSON.stringify(queue[at].approval) === JSON.stringify(next.approval)) return queue
+  return queue.map((current, i) => (i === at ? { ...entry, replaced: at === 0 } : current))
+}
+
+/** Projects measured to start unattended, one of each kind: they only fill the Add box. */
+const EXAMPLES = [
+  { name: 'Excalidraw', kind: 'Web app · Vite', url: 'https://github.com/excalidraw/excalidraw' },
+  { name: 'Heynote', kind: 'Desktop app · Electron', url: 'https://github.com/heyman/heynote' },
+  { name: 'Datasette', kind: 'Python · web', url: 'https://github.com/simonw/datasette' }
+]
+
 export default function App(): JSX.Element {
   const [apps, setApps] = useState<AppView[]>([])
   const [selected, setSelected] = useState<string | null>(null)
   const [progress, setProgress] = useState<Progress>({})
   const [remote, setRemote] = useState<Record<string, string | null>>({})
   const [error, setError] = useState<JobError | null>(null)
-  const [approval, setApproval] = useState<{ key: string; approval: Approval } | null>(null)
+  const [editing, setEditing] = useState<{ appId: string; key?: string } | null>(null)
+  // One approval shown at a time: another one, an agent's start say, waits its turn and never changes the open dialog.
+  const [approvals, setApprovals] = useState<PendingApproval[]>([])
+  const approval = approvals[0]
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [notification, setNotification] = useState<Notification | null>(null)
   /** Applications with a branch that became ready while the tester looked elsewhere. */
   const [unseen, setUnseen] = useState<Set<string>>(new Set())
   const [adding, setAdding] = useState(false)
+  /** The address a `trymydev://` link brought: it fills the Add box, nothing more. */
+  const [linked, setLinked] = useState<string | undefined>()
   const [storage, setStorage] = useState(false)
   const [settings, setSettings] = useState(false)
   const [storageTotal, setStorageTotal] = useState<number | null>(null)
@@ -129,13 +167,27 @@ export default function App(): JSX.Element {
       if (app.id !== selectedRef.current) setUnseen((current) => new Set(current).add(app.id))
     }
 
+    const takeLink = (): void => {
+      void window.trymydev.takeLink().then((url) => {
+        if (!url) return
+        setLinked(url)
+        setAdding(true)
+      })
+    }
+    takeLink()
+
     const offs = [
+      window.trymydev.onLink(takeLink),
       window.trymydev.onStep(onStep),
       window.trymydev.onLog(({ key, line }) =>
         setProgress((p) => (p[key] ? { ...p, [key]: { ...p[key], line } } : p))
       ),
       window.trymydev.onError(setError),
-      window.trymydev.onApproval(setApproval),
+      window.trymydev.onApproval((next) => {
+        // The branch's earlier failure is what the new approval answers: one dialog, not two stacked.
+        setError((current) => (current?.key === next.key ? null : current))
+        setApprovals((queue) => queueApproval(queue, next))
+      }),
       window.trymydev.onUpdated(() => {
         void reload()
         // A start or a removal changes what is on disk; measured once things settle.
@@ -216,6 +268,7 @@ export default function App(): JSX.Element {
             remote={remote}
             onReload={reload}
             ask={setConfirmation}
+            onEditManifest={() => setEditing({ appId: current.id })}
           />
         ) : (
           <div className="welcome">
@@ -247,6 +300,24 @@ export default function App(): JSX.Element {
             <button className="primary" onClick={() => setAdding(true)}>
               Add your first application
             </button>
+            <div className="examples">
+              <span>Or try a well-known one — you still see its commands first:</span>
+              <div>
+                {EXAMPLES.map((example) => (
+                  <button
+                    key={example.url}
+                    className="example"
+                    onClick={() => {
+                      setLinked(example.url)
+                      setAdding(true)
+                    }}
+                  >
+                    <strong>{example.name}</strong>
+                    <span>{example.kind}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
         )}
       </main>
@@ -304,9 +375,15 @@ export default function App(): JSX.Element {
 
       {adding && (
         <AddAppDialog
-          onClose={() => setAdding(false)}
+          key={linked}
+          initialUrl={linked}
+          onClose={() => {
+            setAdding(false)
+            setLinked(undefined)
+          }}
           onAdded={() => {
             setAdding(false)
+            setLinked(undefined)
             void reload()
             void window.trymydev.refresh(undefined, true).then(setApps)
           }}
@@ -321,14 +398,42 @@ export default function App(): JSX.Element {
         />
       )}
       {settings && <SettingsDialog onClose={() => setSettings(false)} />}
-      {error && <ErrorDialog error={error} {...find(error.key)} onClose={() => setError(null)} />}
+      {error && (
+        <ErrorDialog
+          key={`${error.key}\n${error.message}`}
+          error={error}
+          {...find(error.key)}
+          onClose={() => setError(null)}
+          onEditManifest={
+            find(error.key).app
+              ? () => {
+                  setEditing({ appId: find(error.key).app!.id, key: error.key })
+                  setError(null)
+                }
+              : undefined
+          }
+        />
+      )}
+      {editing && apps.some((a) => a.id === editing.appId) && (
+        <ManifestDialog
+          app={apps.find((a) => a.id === editing.appId)!}
+          branchKey={editing.key}
+          onClose={() => setEditing(null)}
+          onSaved={() => {
+            setEditing(null)
+            void reload()
+          }}
+        />
+      )}
       {approval && (
         <ApprovalDialog
+          key={approval.id}
           approval={approval.approval}
           branchKey={approval.key}
           branch={find(approval.key).branch}
-          onClose={() => setApproval(null)}
-          onApproved={() => setApproval(null)}
+          replaced={approval.replaced}
+          onClose={() => setApprovals((queue) => queue.slice(1))}
+          onApproved={() => setApprovals((queue) => queue.slice(1))}
         />
       )}
       {confirmation && (
@@ -378,13 +483,15 @@ function AppPanel({
   progress,
   remote,
   onReload,
-  ask
+  ask,
+  onEditManifest
 }: {
   app: AppView
   progress: Progress
   remote: Record<string, string | null>
   onReload: () => Promise<void>
   ask: Ask
+  onEditManifest: () => void
 }): JSX.Element {
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
@@ -439,6 +546,9 @@ function AppPanel({
             }}
           >
             {checking ? 'Checking…' : 'Check for updates'}
+          </button>
+          <button className="ghost" onClick={onEditManifest}>
+            How it runs
           </button>
           <button
             className="danger"
@@ -709,6 +819,7 @@ function BranchCard({
       {preparing && <Steps progress={progress} now={now} />}
       {!locked && progress && progress.step === 'done' && <div className="last">{progress.message}</div>}
       {expo && <ExpoPanel url={expo} />}
+      {branch.pr !== undefined && <PullPanel branch={branch} />}
 
       <div className="actions">
         {branch.running ? (

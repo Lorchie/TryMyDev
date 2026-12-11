@@ -3,6 +3,7 @@ import { describe, it } from 'node:test'
 import { validate } from '../manifest'
 import { cudaIndex } from '../machine'
 import { builtinFor, builtinProfiles } from './builtin'
+import type { StartSpec } from '../types'
 
 describe('built-in profiles', () => {
   for (const [key, profile] of Object.entries(builtinProfiles())) {
@@ -28,7 +29,7 @@ describe('built-in profiles', () => {
     const install = comfy?.install ?? []
     assert.equal(comfy?.runtime?.python, '3.13')
     assert.deepEqual(install[0]?.when, { gpu: 'nvidia' })
-    assert.equal(install[0]?.run, `pip install torch torchvision torchaudio --extra-index-url ${cudaIndex()}`)
+    assert.equal(install[0]?.run, `pip install torch torchvision torchaudio --index-url ${cudaIndex()}`)
     assert.match(cudaIndex(), /^https:\/\/download\.pytorch\.org\/whl\/cu\d+$/)
     assert.deepEqual(install[1]?.when, { gpu: 'amd', platform: 'linux' })
     assert.match(install[1]?.run ?? '', /--index-url https:\/\/download\.pytorch\.org\/whl\/rocm/)
@@ -101,5 +102,39 @@ describe('built-in profiles', () => {
     })
     const once = modly?.seed?.find((s) => s.path === 'settings.json' && !s.merge)?.json as Record<string, string>
     assert.deepEqual(Object.keys(once), ['modelsDir', 'dependenciesDir'], 'folders are set by the merged keys only')
+  })
+})
+
+describe('Python AI profiles', () => {
+  it('starts text-generation-webui from its own requirements folder, on the CPU without an NVIDIA card', () => {
+    const textgen = builtinFor('oobabooga/textgen')
+    const runs = (textgen?.install ?? []).map((s) => s.run)
+    assert.ok(runs.includes('pip install -r requirements/full/requirements.txt'))
+    assert.ok(runs.includes('pip install -r requirements/full/requirements_cpu_only.txt'))
+    const last = Array.isArray(textgen?.start) ? textgen.start.at(-1) : undefined
+    assert.match(last && 'run' in last ? last.run : '', /--cpu/)
+  })
+
+  it('runs Stable Diffusion web UI on Python 3.10 and clones the Stable Diffusion mirror', () => {
+    const sd = builtinFor('AUTOMATIC1111/stable-diffusion-webui')
+    assert.equal(sd?.runtime?.python, '3.10')
+    assert.match(sd?.env?.STABLE_DIFFUSION_REPO ?? '', /^https:\/\/github\.com\//)
+  })
+
+  it('starts Zettlr without downloading Pandoc through bash', () => {
+    assert.deepEqual(builtinFor('Zettlr/Zettlr')?.env, { BUNDLE_PANDOC: '0' })
+  })
+
+  it('starts Element as the web application, not the desktop one beside it', () => {
+    const element = builtinFor('element-hq/element-web')
+    const start = element?.start as Extract<StartSpec, { mode: 'web' }>
+    assert.equal(start.cwd, 'apps/web')
+    assert.match(start.run, /^pnpm exec webpack-dev-server .* --port \{port\}$/, 'not through Nx')
+    assert.deepEqual(element?.build?.map((s) => s.cwd), ['packages/shared-utils', 'packages/module-api', 'packages/shared-components'])
+  })
+
+  it('keeps GPT-SoVITS on a Starlette gradio 4 can serve', () => {
+    const runs = (builtinFor('bilibili/GPT-SoVITS')?.install ?? []).map((s) => s.run)
+    assert.ok(runs.some((run) => run.includes('starlette<1')))
   })
 })

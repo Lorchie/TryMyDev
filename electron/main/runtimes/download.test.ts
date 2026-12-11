@@ -4,12 +4,13 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import { join } from 'node:path'
+import { crc32 } from 'node:zlib'
 import { after, before, describe, it } from 'node:test'
 import * as tar from 'tar'
 import { BranchLog } from '../logger'
 import { tmpDir } from '../paths'
 import { cleanup, tempDir, useUserData } from '../testing'
-import { fetchArchive, findBinary } from './download'
+import { extract, fetchArchive, findBinary, stripInto, zipTool } from './download'
 
 const sha256 = (data: Buffer): string => createHash('sha256').update(data).digest('hex')
 const files = new Map<string, Buffer | string>()
@@ -114,6 +115,84 @@ describe('fetchArchive', () => {
     const target = dest()
     await fetchArchive({ url: `${base}/rt.zip`, dest: target, checksum: { value: sha256(body) }, strip: 1, log })
     assert.equal(readFileSync(join(target, 'bin', 'tool.txt'), 'utf-8'), 'runtime')
+  })
+})
+
+/** A zip archive of stored entries, written by hand: no system tool has to create one. */
+function zipOf(entries: Record<string, string>): Buffer {
+  const locals: Buffer[] = []
+  const centrals: Buffer[] = []
+  let offset = 0
+  for (const [name, text] of Object.entries(entries)) {
+    const body = Buffer.from(text)
+    const path = Buffer.from(name)
+    const crc = crc32(body)
+    const local = Buffer.alloc(30)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt16LE(0x21, 12)
+    local.writeUInt32LE(crc, 14)
+    local.writeUInt32LE(body.length, 18)
+    local.writeUInt32LE(body.length, 22)
+    local.writeUInt16LE(path.length, 26)
+    const central = Buffer.alloc(46)
+    central.writeUInt32LE(0x02014b50, 0)
+    central.writeUInt16LE(20, 4)
+    central.writeUInt16LE(20, 6)
+    central.writeUInt16LE(0x21, 14)
+    central.writeUInt32LE(crc, 16)
+    central.writeUInt32LE(body.length, 20)
+    central.writeUInt32LE(body.length, 24)
+    central.writeUInt16LE(path.length, 28)
+    central.writeUInt32LE(offset, 42)
+    locals.push(local, path, body)
+    centrals.push(central, path)
+    offset += local.length + path.length + body.length
+  }
+  const directory = Buffer.concat(centrals)
+  const end = Buffer.alloc(22)
+  end.writeUInt32LE(0x06054b50, 0)
+  end.writeUInt16LE(Object.keys(entries).length, 8)
+  end.writeUInt16LE(Object.keys(entries).length, 10)
+  end.writeUInt32LE(directory.length, 12)
+  end.writeUInt32LE(offset, 16)
+  return Buffer.concat([...locals, directory, end])
+}
+
+describe('extract', () => {
+  it('extracts a zip archive on every system, dropping its top folder', async () => {
+    const zip = join(work, 'platform-tools.zip')
+    writeFileSync(zip, zipOf({ 'platform-tools/adb.txt': 'adb', 'platform-tools/lib/x.txt': 'x' }))
+    const target = join(work, 'unzipped')
+    mkdirSync(target)
+    await extract(zip, target, 1)
+    assert.equal(readFileSync(join(target, 'adb.txt'), 'utf-8'), 'adb')
+    assert.equal(readFileSync(join(target, 'lib', 'x.txt'), 'utf-8'), 'x')
+    assert.deepEqual(readdirSync(work).filter((name) => name.startsWith('unzipped')), ['unzipped'])
+  })
+
+  it('reads zip archives with bsdtar where the system has it, else unzip, else says what to install', () => {
+    const none = (): undefined => undefined
+    assert.match(zipTool('win32', none).file, /System32[\\/]tar\.exe$/i)
+    assert.deepEqual(zipTool('darwin', none), { file: '/usr/bin/tar', strips: true })
+    // GNU tar, Linux's tar, cannot read a zip archive.
+    assert.deepEqual(zipTool('linux', (name) => (name === 'bsdtar' ? '/usr/bin/bsdtar' : '/usr/bin/' + name)), { file: '/usr/bin/bsdtar', strips: true })
+    assert.deepEqual(zipTool('linux', (name) => (name === 'unzip' ? '/usr/bin/unzip' : undefined)), { file: '/usr/bin/unzip', strips: false })
+    assert.throws(() => zipTool('linux', none), /needs bsdtar or unzip[\s\S]*apt install unzip/)
+  })
+
+  it('drops leading folders the way tar does, merging what they hold', async () => {
+    const from = join(work, 'strip-from')
+    const to = join(work, 'strip-to')
+    mkdirSync(join(from, 'a', 'bin'), { recursive: true })
+    mkdirSync(join(from, 'b', 'bin'), { recursive: true })
+    mkdirSync(to)
+    writeFileSync(join(from, 'top.txt'), 'dropped')
+    writeFileSync(join(from, 'a', 'bin', 'one'), '1')
+    writeFileSync(join(from, 'b', 'bin', 'two'), '2')
+    await stripInto(from, to, 1)
+    assert.deepEqual(readdirSync(to), ['bin'])
+    assert.deepEqual(readdirSync(join(to, 'bin')).sort(), ['one', 'two'])
   })
 })
 

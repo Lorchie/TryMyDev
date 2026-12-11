@@ -24,7 +24,7 @@ export function chooseUserData(): void {
  *                               global, because a Node 22 or a wheel of numpy 2.1 is the same
  *                               for everyone
  *   apps/<app>/shared/…         what only means something inside one application
- *   apps/<app>/branches/<key>/  one branch: sources, data, logs, state
+ *   apps/<app>/branches/<key>/  one branch: data, logs, state — its sources sit in the short folder
  */
 export const rootDir = (): string => app.getPath('userData')
 
@@ -37,13 +37,13 @@ export const appShared = (appId: string, sharePath: string): string =>
 
 export const branchDir = (appId: string, key: string): string =>
   join(appDir(appId), 'branches', key)
-export const checkoutDir = (appId: string, key: string): string =>
-  join(branchDir(appId, key), 'checkout')
 export const branchDataDir = (appId: string, key: string): string =>
   join(branchDir(appId, key), 'data')
 export const logsDir = (appId: string, key: string): string => join(branchDir(appId, key), 'logs')
 export const statePath = (appId: string, key: string): string =>
   join(branchDir(appId, key), 'state.json')
+/** A pull request's text and the tester's ticks. */
+export const pullPath = (appId: string, key: string): string => join(branchDir(appId, key), 'pull.json')
 
 /**
  * Python on Windows stops at 260 characters, and some trees it builds — an extension and
@@ -56,12 +56,28 @@ export const shortDir = (appId: string): string =>
 /** Names the profile and application a short folder belongs to. */
 export const shortOwnerPath = (dir: string): string => join(dir, 'owner.json')
 
+/**
+ * A branch's sources, in the short folder: cl.exe stops at 260 characters even with long paths on, and a
+ * native module's object files sit deep in node_modules (marktext's `ced`: 269 characters under
+ * `apps/…/branches/<key>/checkout`, about 195 here). Data, logs and state stay in the branch folder.
+ */
+export const checkoutsDir = (appId: string): string => join(shortDir(appId), 'b')
+export const checkoutDir = (appId: string, key: string): string => join(checkoutsDir(appId), key)
+/** Where a branch's sources were before 2026-12-02: Storage removes them. */
+export const formerCheckoutDir = (appId: string, key: string): string => join(branchDir(appId, key), 'checkout')
+
 export const storeDir = (): string => join(rootDir(), 'store')
 export const tmpDir = (): string => join(storeDir(), 'tmp')
 /** Node installs, keyed by lockfile hash and shaped like a real project. */
 export const nodeCacheDir = (lockHash: string): string => join(storeDir(), 'node-deps', lockHash)
 export const nodeModulesStore = (lockHash: string): string =>
   join(nodeCacheDir(lockHash), 'node_modules')
+/** Workspace packages whose own node_modules the store keeps beside the root's, at the same relative paths. */
+export const nestedList = (lockHash: string): string => join(nodeCacheDir(lockHash), 'nested.json')
+/** Set once a tree's files are linked to `filesStore`: trees installed before are linked at start. */
+export const dedupedMarker = (lockHash: string): string => join(nodeCacheDir(lockHash), '.deduped')
+/** Every dependency file once, by digest: the trees of node-deps are hard links to it. */
+export const filesStore = (): string => join(storeDir(), 'files')
 /** Python environments, keyed by the hash of the files that define them. */
 export const venvStore = (reqHash: string): string => join(storeDir(), 'venvs', reqHash)
 export const runtimeDir = (kind: string, id: string): string => join(storeDir(), kind, id)
@@ -80,7 +96,7 @@ export const androidUserDir = (): string => join(storeDir(), 'android', 'user')
 export const androidAvdDir = (): string => join(storeDir(), 'android', 'avd')
 
 /** Download caches of the tools TryMyDev runs — in the store, where Storage sees them. */
-export const CACHE_TOOLS = ['uv', 'npm', 'pip', 'electron', 'gradle', 'pub'] as const
+export const CACHE_TOOLS = ['uv', 'npm', 'pip', 'electron', 'gradle', 'pub', 'corepack', 'pnpm', 'yarn', 'mkcert'] as const
 export type CacheTool = (typeof CACHE_TOOLS)[number]
 export const cacheDir = (tool: CacheTool): string => join(storeDir(), 'cache', tool)
 

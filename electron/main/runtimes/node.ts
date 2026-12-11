@@ -12,10 +12,10 @@ import type { BranchLog } from '../logger'
  * downloading its binary. A real Node makes every npm lifecycle script behave as
  * it does on a developer machine, and it is the same download for every app.
  */
-const DEFAULT = '22.23.2'
+export const SHIPPED_NODE = '22.23.2'
 
 /**
- * Digests of the DEFAULT archives, copied from nodejs.org/dist/v22.23.2/SHASUMS256.txt:
+ * Digests of the SHIPPED_NODE archives, copied from nodejs.org/dist/v22.23.2/SHASUMS256.txt:
  * the Node shipped by default is checked against what was reviewed, not only against the
  * server that serves it. Other versions are checked against SHASUMS256.txt.
  */
@@ -28,7 +28,7 @@ const DEFAULT_SHA256: Record<string, string> = {
   'linux-arm64': '013b59cfd2819703a6f4a14ab891fc46fc2a4e3f5bcd92de3fb4929b43e35b30'
 }
 
-type Wanted = { exact: string } | { major: string }
+type Wanted = { exact: string } | { major: string; range: string }
 
 /**
  * What a manifest or an `engines` field asks for. An exact version is taken as is.
@@ -40,12 +40,71 @@ function wanted(version?: string): Wanted {
   const clean = (version ?? '').trim().replace(/^v/, '')
   if (/^\d+\.\d+\.\d+$/.test(clean)) return { exact: clean }
   const major = clean.match(/\d+/)?.[0]
-  const ours = DEFAULT.split('.')[0]
-  const atLeast = clean.startsWith('>') && !clean.includes('<')
-  if (!major || major === ours || (atLeast && Number(ours) >= Number(major))) {
-    return { exact: DEFAULT }
+  if (!major || satisfies(SHIPPED_NODE, clean)) return { exact: SHIPPED_NODE }
+  // The newest line the range allows, a long-term one (even) first: "^18 || ^20" and ">=18 <21"
+  // are 20, ">=18 <20" and "<20 >=18" are 18.
+  const named = (clean.match(/(?<![\d.])\d+/g) ?? []).map(Number).filter((n) => n < 1000)
+  const allowed: number[] = []
+  for (let line = Math.max(...named); line >= Math.min(...named); line--) {
+    if (satisfies(`${line}.999.999`, clean)) allowed.push(line)
   }
-  return { major }
+  return { major: String(allowed.find((line) => line % 2 === 0) ?? allowed[0] ?? major), range: clean }
+}
+
+/**
+ * Whether a version meets an npm range: `||`, `>=` `<=` `>` `<` `=`, `^`, `~`, x-ranges and
+ * hyphen ranges. Anything it cannot read is not met, and the range's first major is taken.
+ */
+export function satisfies(version: string, range: string): boolean {
+  const v = version.split('.').map(Number)
+  const cmp = (a: number[], b: number[]): number => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]
+  /** A partial version: its numbers, and how many were given before an x or the end. */
+  const partial = (text: string): { at: number[]; given: number } | undefined => {
+    const parts = text.replace(/^v/, '').split('.')
+    if (parts.length > 3) return undefined
+    const at: number[] = []
+    for (const part of parts) {
+      if (/^[x*]$/i.test(part)) break
+      if (!/^\d+$/.test(part)) return undefined
+      at.push(Number(part))
+    }
+    const given = at.length
+    while (at.length < 3) at.push(0)
+    return { at, given }
+  }
+  /** The first version past `at` once part `i` goes up: bump([18, 2, 1], 1) is 18.3.0. */
+  const bump = (at: number[], i: number): number[] => at.map((n, k) => (k < i ? n : k === i ? n + 1 : 0))
+  /** The version just above everything a partial covers: 18.2 → 18.3.0, 18 → 19.0.0. */
+  const above = ({ at, given }: { at: number[]; given: number }): number[] =>
+    given === 0 ? [Infinity, 0, 0] : bump(at, given - 1)
+
+  const meets = (comparator: string): boolean | undefined => {
+    const m = comparator.match(/^(>=|<=|>|<|=|\^|~)?\s*(\S+)$/)
+    if (!m) return undefined
+    const p = partial(m[2])
+    if (!p) return undefined
+    const low = p.at
+    switch (m[1]) {
+      case '>=': return cmp(v, low) >= 0
+      case '>': return cmp(v, above(p)) >= 0
+      case '<': return cmp(v, low) < 0
+      case '<=': return cmp(v, above(p)) < 0
+      case '^': {
+        if (!p.given) return true
+        const first = low.slice(0, p.given).findIndex((n) => n !== 0)
+        return cmp(v, low) >= 0 && cmp(v, bump(low, first < 0 ? p.given - 1 : first)) < 0
+      }
+      case '~': return !p.given || (cmp(v, low) >= 0 && cmp(v, bump(low, Math.min(p.given, 2) - 1)) < 0)
+      default: return cmp(v, low) >= 0 && cmp(v, above(p)) < 0
+    }
+  }
+
+  return range.split('||').some((set) => {
+    const hyphen = set.trim().match(/^(\S+)\s+-\s+(\S+)$/)
+    const comparators = hyphen ? [`>=${hyphen[1]}`, `<=${hyphen[2]}`] : set.trim().replace(/(>=|<=|>|<|=|\^|~)\s+/g, '$1').split(/\s+/).filter(Boolean)
+    if (!comparators.length) return true
+    return comparators.every((c) => meets(c) === true)
+  })
 }
 
 function slug(): string {
@@ -72,14 +131,14 @@ function layout(version: string): NodeRuntime {
 /** The runtime already on disk, or null. Never touches the network. */
 export function cachedNode(version?: string): NodeRuntime | null {
   const want = wanted(version)
-  const exact = 'exact' in want ? want.exact : newestInstalled(want.major)
+  const exact = 'exact' in want ? want.exact : newestInstalled(want.major, want.range)
   if (!exact) return null
   const rt = layout(exact)
   return existsSync(rt.bin) ? rt : null
 }
 
-/** Highest complete release of a major line already on disk. */
-function newestInstalled(major: string): string | undefined {
+/** Highest complete release of a major line already on disk, one meeting the range first. */
+function newestInstalled(major: string, range: string): string | undefined {
   let names: string[]
   try {
     names = readdirSync(join(storeDir(), 'node'))
@@ -87,22 +146,25 @@ function newestInstalled(major: string): string | undefined {
     return undefined
   }
   const pattern = new RegExp(`^node-(${major}\\.\\d+\\.\\d+)-${slug()}$`)
-  return names
+  const installed = names
     .map((name) => name.match(pattern)?.[1])
     .filter((version): version is string => version !== undefined && existsSync(layout(version).bin))
     .sort((a, b) => {
       const [x, y] = [a.split('.').map(Number), b.split('.').map(Number)]
       return x[0] - y[0] || x[1] - y[1] || x[2] - y[2]
     })
-    .pop()
+  return installed.filter((version) => satisfies(version, range)).pop()
 }
 
-/** Latest release of a major line, from the index nodejs.org publishes newest first. */
-async function latestOf(major: string): Promise<string> {
+/**
+ * Latest release of a major line meeting the range, from the index nodejs.org publishes newest first:
+ * `>=22.23.5` is a later 22 than the one shipped (material-ui), not the shipped one.
+ */
+async function latestOf(major: string, range: string): Promise<string> {
   const res = await request('https://nodejs.org/dist/index.json')
   if (!res.ok) throw new Error(`Could not list the Node.js releases (HTTP ${res.status}).`)
-  const releases = (await res.json()) as { version: string }[]
-  const release = releases.find((r) => r.version.startsWith(`v${major}.`))
+  const releases = ((await res.json()) as { version: string }[]).filter((r) => r.version.startsWith(`v${major}.`))
+  const release = releases.find((r) => satisfies(r.version.slice(1), range)) ?? releases[0]
   if (!release) throw new Error(`Node.js ${major} does not exist.`)
   return release.version.slice(1)
 }
@@ -112,7 +174,7 @@ export async function ensureNode(version: string | undefined, log: BranchLog): P
   if (cached) return cached
 
   const want = wanted(version)
-  const resolved = 'exact' in want ? want.exact : await latestOf(want.major)
+  const resolved = 'exact' in want ? want.exact : await latestOf(want.major, want.range)
   const rt = layout(resolved)
 
   return withLock(`runtime:${rt.id}`, async () => {
@@ -123,7 +185,7 @@ export async function ensureNode(version: string | undefined, log: BranchLog): P
     const file = `${name}.${isZip ? 'zip' : 'tar.gz'}`
     log.line(`[runtime] Node ${resolved} (${slug()})`)
 
-    const pinned = resolved === DEFAULT ? DEFAULT_SHA256[slug()] : undefined
+    const pinned = resolved === SHIPPED_NODE ? DEFAULT_SHA256[slug()] : undefined
     await fetchArchive({
       url: `https://nodejs.org/dist/v${resolved}/${file}`,
       dest: runtimeDir('node', rt.id),

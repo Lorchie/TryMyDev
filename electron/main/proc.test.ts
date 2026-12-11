@@ -19,15 +19,18 @@ import { cacheDir, pythonsDir } from './paths'
 import {
   buildEnv,
   capture,
+  inheritedPath,
+  killSteps,
   killTree,
   processImage,
   processStartTime,
   run,
   splitCommand,
   startProcess,
+  uvPipArgs,
   type RunContext
 } from './proc'
-import { ensureShims } from './runtimes/shim'
+import { ensurePythonShims, ensureShims } from './runtimes/shim'
 import { cleanup, isAlive, tempDir, until, useUserData } from './testing'
 
 describe('splitCommand', () => {
@@ -58,7 +61,60 @@ describe('splitCommand', () => {
   })
 })
 
+describe('uvPipArgs', () => {
+  it("compares every index, as pip does, when the command adds one", () => {
+    assert.deepEqual(uvPipArgs(['install', 'torch', '--extra-index-url', 'https://x/cu130'], 'py'), [
+      'pip', 'install', 'torch', '--extra-index-url', 'https://x/cu130', '--index-strategy', 'unsafe-best-match', '--python', 'py'
+    ])
+  })
+  it('leaves a single index and a chosen strategy alone', () => {
+    assert.deepEqual(uvPipArgs(['install', '-r', 'r.txt'], 'py'), ['pip', 'install', '-r', 'r.txt', '--python', 'py'])
+    const chosen = ['install', '--extra-index-url=https://x', '--index-strategy=first-index']
+    assert.deepEqual(uvPipArgs(chosen, 'py'), ['pip', ...chosen, '--python', 'py'])
+  })
+})
+
 describe('buildEnv', () => {
+  it("keeps the tester's PATH short: no folder twice, none that is gone", () => {
+    const here = process.cwd()
+    const again = process.platform === 'win32' ? `${here.toUpperCase()}\\` : here
+    const gone = join(here, 'no-such-folder-of-a-removed-program')
+    assert.deepEqual(inheritedPath([here, gone, again, '', 'relative-bin', `"${here}"`].join(delimiter)), [here, 'relative-bin'])
+  })
+
+  it('puts System32 before Unix tools a Git Bash put first: GNU tar reads C:\\ as a host', { skip: process.platform !== 'win32' }, () => {
+    const system = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32')
+    const unix = process.cwd()
+    assert.deepEqual(inheritedPath([unix, `${system}\\`].join(delimiter)), [`${system}\\`, unix])
+  })
+
+  it("puts vswhere's folder on PATH, last, where Visual Studio is installed", () => {
+    const installer = join(process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)', 'Microsoft Visual Studio', 'Installer')
+    const installed = process.platform === 'win32' && existsSync(join(installer, 'vswhere.exe'))
+    const dirs = (buildEnv({ toolchain: { pathDirs: [] }, cwd: '.', log: undefined as never }).PATH ?? '').split(delimiter)
+    assert.equal(dirs.at(-1) === installer, installed)
+  })
+
+  it("puts the environment's Scripts folder first and names the interpreter for the python3 wrapper", () => {
+    const venv = join(process.cwd(), 'venv', 'Scripts', 'python.exe')
+    const env = buildEnv({ toolchain: { pathDirs: [process.cwd()], venvPython: venv }, cwd: '.', log: undefined as never })
+    assert.equal(env.PATH?.split(delimiter)[0], dirname(venv))
+    assert.equal(env.TRYMYDEV_PYTHON, venv)
+  })
+
+  it('writes a python3 wrapper on Windows, where the name opens the Store', { skip: process.platform !== 'win32' }, async () => {
+    const before = process.env.TRYMYDEV_USER_DATA
+    const data = useUserData()
+    try {
+      const [dir] = await ensurePythonShims()
+      assert.match(readFileSync(join(dir, 'python3.cmd'), 'utf-8'), /^@echo off\r\n"%TRYMYDEV_PYTHON%" %\*\r\n$/)
+    } finally {
+      if (before === undefined) delete process.env.TRYMYDEV_USER_DATA
+      else process.env.TRYMYDEV_USER_DATA = before
+      await cleanup(data)
+    }
+  })
+
   it('puts the toolchain first on PATH, lets extra variables win, never runs Electron as Node', () => {
     process.env.ELECTRON_RUN_AS_NODE = '1'
     try {
@@ -89,6 +145,16 @@ describe('buildEnv', () => {
       assert.equal(env.UV_PYTHON_INSTALL_DIR, pythonsDir())
       assert.equal(env.UV_PYTHON_PREFERENCE, 'only-managed')
       assert.equal(env.VIRTUAL_ENV, undefined)
+      // Turborepo would hand its tasks none of the above.
+      assert.equal(env.TURBO_ENV_MODE, 'loose')
+      assert.equal(env.NX_DAEMON, 'false', 'no Nx daemon outlives a stopped branch')
+      assert.equal(env.NX_CACHE_DIRECTORY, '.nx/cache', "a fork's Nx cache is never shared with the official branch")
+      assert.equal(env.npm_config_python, undefined, "node-gyp's own lookup unless node-sass needs ours")
+      const gyp = buildEnv({ toolchain: { pathDirs: [], gypPython: 'C:\\py311\\python.exe' }, cwd: '.', log: undefined as never })
+      assert.equal(gyp.npm_config_python, 'C:\\py311\\python.exe')
+      assert.equal(env.BROWSER, 'none', 'a dev server opens no browser beside our window')
+      assert.equal(env.TRUST_STORES, 'none', 'mkcert -install adds no root authority to the tester’s trust stores')
+      assert.match(env.CAROOT ?? '', /mkcert$/)
     } finally {
       delete process.env.VIRTUAL_ENV
     }
@@ -110,13 +176,14 @@ describe('buildEnv', () => {
       PIP_USER: '1',
       UV_NO_MANAGED_PYTHON: '1',
       CONDA_DEFAULT_ENV: 'base',
+      NoDefaultCurrentDirectoryInExePath: '1',
       ELECTRON_MIRROR: 'https://mirror.example/electron/',
       npm_config_registry: 'https://registry.example/'
     }
     Object.assign(process.env, settings)
     try {
       const env = buildEnv({ toolchain: { pathDirs: [], env: { NODE_ENV: 'development' } }, cwd: '.', log: undefined as never })
-      for (const name of ['NODE_OPTIONS', 'npm_config_ignore_scripts', 'NPM_CONFIG_OMIT', 'PYTHONPATH', 'PYTHONHOME', 'PIP_USER', 'UV_NO_MANAGED_PYTHON', 'CONDA_DEFAULT_ENV']) {
+      for (const name of ['NODE_OPTIONS', 'npm_config_ignore_scripts', 'NPM_CONFIG_OMIT', 'PYTHONPATH', 'PYTHONHOME', 'PIP_USER', 'UV_NO_MANAGED_PYTHON', 'CONDA_DEFAULT_ENV', 'NoDefaultCurrentDirectoryInExePath']) {
         assert.equal(env[name], undefined, name)
       }
       assert.equal(env.NODE_ENV, 'development', 'set by the manifest')
@@ -223,7 +290,7 @@ describe('what reaches an application', () => {
       assert.equal(env.HF_TOKEN, 'needed', 'named in TRYMYDEV_PASS_ENV')
       assert.equal(env.TOKENIZERS_PARALLELISM, 'false')
       assert.equal(env.HF_HOME, 'D:\\hf')
-      assert.equal(env.SSH_AUTH_SOCK, 'sock')
+      assert.equal(env.SSH_AUTH_SOCK, undefined, "the tester's SSH agent would sign for a branch's scripts")
       assert.equal(env.MANIFEST_TOKEN, 'set by the manifest')
     } finally {
       for (const name of Object.keys(variables)) delete process.env[name]
@@ -368,6 +435,36 @@ setInterval(() => {}, 1000)`
     controller.abort()
     await assert.rejects(running, /Command failed/)
     await until(() => !isAlive(grandchild))
+  })
+
+  it('kills a command at once when its job was cancelled before it started', async () => {
+    const pidFile = join(work, 'precancelled.pid')
+    const controller = new AbortController()
+    controller.abort()
+    const running = run(`node child.js "${pidFile}"`, { ...ctx, signal: controller.signal })
+    const timeout = new Promise((_resolve, reject) => setTimeout(() => reject(new Error('still running')), 10_000).unref())
+    await assert.rejects(Promise.race([running, timeout]), /Command failed/)
+  })
+
+  it('kills the steps still running when TryMyDev quits, never a detached application', async () => {
+    const stepPid = join(work, 'step.pid')
+    const appPid = join(work, 'detached.pid')
+    const step = run(`node parent.js "${stepPid}"`, ctx)
+    const fd = openSync(join(work, 'detached.log'), 'a')
+    const detached = startProcess(`node child.js "${appPid}"`, ctx, fd)
+    closeSync(fd)
+    const grandchild = await waitForPid(stepPid)
+    const application = await waitForPid(appPid)
+
+    killSteps()
+    await assert.rejects(step, /Command failed/)
+    await until(() => !isAlive(grandchild))
+    try {
+      assert.ok(isAlive(application), 'an application meant to outlive TryMyDev')
+    } finally {
+      killTree(detached)
+      await until(() => !isAlive(application))
+    }
   })
 
   it('names the executable behind a PID, and nothing for a PID no one holds', async () => {

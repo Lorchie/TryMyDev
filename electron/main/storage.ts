@@ -1,8 +1,8 @@
 import { existsSync, readFileSync } from 'fs'
-import { mkdir, readdir, rename, stat, statfs } from 'fs/promises'
+import { mkdir, rename, statfs, writeFile } from 'fs/promises'
 import { join } from 'path'
 import { appLog } from './applog'
-import { readJson, removeTree } from './fsx'
+import { dedupeTree, readJson, readdir, removeTree, stat, sweepStore } from './fsx'
 import { withLock } from './lock'
 import {
   CACHE_TOOLS,
@@ -11,6 +11,13 @@ import {
   appsDir,
   branchDir,
   cacheDir,
+  checkoutDir,
+  checkoutsDir,
+  dedupedMarker,
+  formerCheckoutDir,
+  filesStore,
+  nodeCacheDir,
+  nodeModulesStore,
   rootDir,
   shortDir,
   shortOwnerPath,
@@ -53,9 +60,21 @@ interface Leftover {
   appId: string
   /** Set for a branch folder; absent for a whole application. */
   key?: string
+  /** The sources of a branch still registered, where versions before 2026-12-02 kept them. */
+  former?: true
 }
 
-async function sizeOf(path: string): Promise<number> {
+/** A branch whose application may still run from its folder: nothing of it is removed. */
+function mayRun(appId: string, key: string): boolean {
+  const state = readJson<BranchState>(statePath(appId, key), {})
+  return state.running !== undefined
+}
+
+/**
+ * `seen` holds the files with several names met so far: a checkout's node_modules is made of hard
+ * links of the store's, and counts once — for whichever is measured first.
+ */
+async function sizeOf(path: string, seen?: Set<string>, exclusive = false): Promise<number> {
   let total = 0
   let entries
   try {
@@ -68,10 +87,19 @@ async function sizeOf(path: string): Promise<number> {
     // Links point into the shared stores; counting them would report the same
     // gigabytes once per branch.
     if (entry.isSymbolicLink()) continue
-    if (entry.isDirectory()) total += await sizeOf(child)
+    if (entry.isDirectory()) total += await sizeOf(child, seen, exclusive)
     else {
       try {
-        total += (await stat(child)).size
+        // bigint: an NTFS file id does not fit a number.
+        const info = await stat(child, { bigint: true })
+        // Removing a file still linked elsewhere frees nothing.
+        if (exclusive && info.nlink > 1n) continue
+        if (seen && info.nlink > 1n) {
+          const id = `${info.dev}:${info.ino}`
+          if (seen.has(id)) continue
+          seen.add(id)
+        }
+        total += Number(info.size)
       } catch {
         /* vanished mid-walk */
       }
@@ -191,7 +219,9 @@ async function leftovers(): Promise<Leftover[]> {
   for (const name of existsSync(shortRoot()) ? await readdir(shortRoot()) : []) {
     const path = join(shortRoot(), name)
     const owner = readJson<{ root?: string; appId?: string }>(shortOwnerPath(path), {})
-    if (owner.root === rootDir() && owner.appId && !apps.has(owner.appId)) {
+    // Four hex characters can be shared: a registered application whose short folder this is keeps it.
+    const inUse = [...apps.keys()].some((id) => shortDir(id) === path)
+    if (owner.root === rootDir() && owner.appId && !apps.has(owner.appId) && !inUse) {
       found.push({ label: `Removed application · ${owner.appId} · short-path folder`, path, appId: owner.appId })
     }
   }
@@ -203,18 +233,26 @@ async function leftovers(): Promise<Leftover[]> {
       continue
     }
     const base = join(appDir(id), 'branches')
-    if (!existsSync(base)) continue
-    for (const key of await readdir(base)) {
-      if (keys.has(key)) continue
-      found.push({ label: `${app.name} · removed branch ${key}`, path: branchDir(id, key), appId: id, key })
+    for (const key of existsSync(base) ? await readdir(base) : []) {
+      if (!keys.has(key)) {
+        found.push({ label: `${app.name} · removed branch ${key}`, path: branchDir(id, key), appId: id, key })
+      } else if (existsSync(formerCheckoutDir(id, key)) && !mayRun(id, key)) {
+        found.push({ label: `${app.name} · sources kept by an earlier version`, path: formerCheckoutDir(id, key), appId: id, key, former: true })
+      }
+    }
+    // Sources of removed branches, in the short folder. `<key>.new` is a download under way.
+    for (const name of existsSync(checkoutsDir(id)) ? await readdir(checkoutsDir(id)) : []) {
+      if (keys.has(name.replace(/\.new$/, ''))) continue
+      found.push({ label: `${app.name} · sources of removed branch ${name}`, path: join(checkoutsDir(id), name), appId: id, key: name })
     }
   }
   return found
 }
 
 function stillRegistered(leftover: Leftover): boolean {
+  if (leftover.former) return mayRun(leftover.appId, leftover.key!)
   return leftover.key
-    ? registry.branches().some((b) => b.key === leftover.key)
+    ? registry.branches().some((b) => b.key === leftover.key!.replace(/\.new$/, ''))
     : registry.apps().some((a) => a.id === leftover.appId)
 }
 
@@ -239,6 +277,22 @@ function legacyPython(): { path: string; used: boolean } | undefined {
 export async function usage(): Promise<UsageEntry[]> {
   const referenced = referencedKeys()
   const entries: UsageEntry[] = []
+  // Environments first: what a branch shares with one is the environment's, not the branch's.
+  const seen = new Set<string>()
+
+  for (const store of STORES) {
+    const base = join(storeDir(), store.dir)
+    if (!existsSync(base)) continue
+    for (const key of await readdir(base)) {
+      entries.push({
+        label: `${store.name} · ${key.slice(0, 8)}`,
+        path: join(base, key),
+        bytes: await sizeOf(join(base, key), seen),
+        orphan: referenced.unreadable.length === 0 && !referenced[store.kind].has(key),
+        group: 'Environments'
+      })
+    }
+  }
 
   for (const app of registry.apps()) {
     const branchList = registry.branches(app.id)
@@ -246,7 +300,7 @@ export async function usage(): Promise<UsageEntry[]> {
       entries.push({
         label: `${app.name} · ${refLabel(branch)}`,
         path: branchDir(app.id, branch.key),
-        bytes: await sizeOf(branchDir(app.id, branch.key)),
+        bytes: (await sizeOf(branchDir(app.id, branch.key), seen)) + (await sizeOf(checkoutDir(app.id, branch.key), seen)),
         orphan: false,
         group: app.name,
         appId: app.id,
@@ -258,7 +312,7 @@ export async function usage(): Promise<UsageEntry[]> {
       entries.push({
         label: `${app.name} · shared data`,
         path: shared,
-        bytes: await sizeOf(shared),
+        bytes: await sizeOf(shared, seen),
         orphan: branchList.length === 0,
         group: app.name,
         appId: app.id
@@ -269,7 +323,7 @@ export async function usage(): Promise<UsageEntry[]> {
       entries.push({
         label: `${app.name} · short-path folder`,
         path: short,
-        bytes: await sizeOf(short),
+        bytes: await sizeOf(short, seen),
         orphan: branchList.length === 0,
         group: app.name,
         appId: app.id
@@ -281,24 +335,10 @@ export async function usage(): Promise<UsageEntry[]> {
     entries.push({
       label: leftover.label,
       path: leftover.path,
-      bytes: await sizeOf(leftover.path),
+      bytes: await sizeOf(leftover.path, seen),
       orphan: true,
       group: 'Leftovers'
     })
-  }
-
-  for (const store of STORES) {
-    const base = join(storeDir(), store.dir)
-    if (!existsSync(base)) continue
-    for (const key of await readdir(base)) {
-      entries.push({
-        label: `${store.name} · ${key.slice(0, 8)}`,
-        path: join(base, key),
-        bytes: await sizeOf(join(base, key)),
-        orphan: referenced.unreadable.length === 0 && !referenced[store.kind].has(key),
-        group: 'Environments'
-      })
-    }
   }
 
   // Nothing installed depends on a download cache: uv hardlinks what it installs.
@@ -308,7 +348,7 @@ export async function usage(): Promise<UsageEntry[]> {
       entries.push({
         label: `Download cache · ${tool}`,
         path: dir,
-        bytes: await sizeOf(dir),
+        bytes: await sizeOf(dir, seen),
         orphan: true,
         group: 'Download caches'
       })
@@ -319,7 +359,7 @@ export async function usage(): Promise<UsageEntry[]> {
     entries.push({
       label: 'Being cleaned up',
       path: trashDir(),
-      bytes: await sizeOf(trashDir()),
+      bytes: await sizeOf(trashDir(), seen),
       orphan: true,
       group: 'Leftovers'
     })
@@ -330,13 +370,13 @@ export async function usage(): Promise<UsageEntry[]> {
     entries.push({
       label: 'Runtime · Python (earlier version)',
       path: legacy.path,
-      bytes: await sizeOf(legacy.path),
+      bytes: await sizeOf(legacy.path, seen),
       orphan: !legacy.used,
       group: 'Tools'
     })
   }
 
-  for (const kind of ['node', 'pythons', 'uv', 'java', 'android', 'scrcpy', 'flutter', 'git'] as const) {
+  for (const kind of ['node', 'pythons', 'uv', 'java', 'android', 'scrcpy', 'flutter', 'git', 'osv-scanner'] as const) {
     const base = join(storeDir(), kind)
     if (!existsSync(base)) continue
     for (const entry of await readdir(base, { withFileTypes: true })) {
@@ -345,7 +385,7 @@ export async function usage(): Promise<UsageEntry[]> {
       entries.push({
         label: `Runtime · ${entry.name}`,
         path: join(base, entry.name),
-        bytes: await sizeOf(join(base, entry.name)),
+        bytes: await sizeOf(join(base, entry.name), seen),
         orphan: false,
         group: 'Tools'
       })
@@ -377,7 +417,7 @@ export function prune(options: PruneOptions = {}): Promise<number> {
         await withLock(`${store.lock}:${key}`, async () => {
           const referenced = referencedKeys()
           if (referenced.unreadable.length > 0 || referenced[store.kind].has(key)) return
-          removed += await sizeOf(join(base, key))
+          removed += await sizeOf(join(base, key), undefined, true)
           await removeTree(join(base, key))
         })
       }
@@ -410,6 +450,26 @@ export function prune(options: PruneOptions = {}): Promise<number> {
       }
     }
     removed += await emptyTrash()
+    // Last: the trees removed above leave their shared files linked by nothing.
+    if (existsSync(filesStore())) removed += await sweepStore(filesStore())
     return removed
   })
+}
+
+/**
+ * Trees installed before files were shared are linked to `filesStore` once, at start, each under
+ * the lock its writers take; a branch gets the shared files the next time its tree is copied.
+ */
+export async function dedupeStores(): Promise<number> {
+  const base = join(storeDir(), 'node-deps')
+  if (!existsSync(base)) return 0
+  let saved = 0
+  for (const key of await readdir(base)) {
+    await withLock(`node-deps:${key}`, async () => {
+      if (!existsSync(join(nodeCacheDir(key), '.installed')) || existsSync(dedupedMarker(key))) return
+      saved += await dedupeTree(nodeModulesStore(key), filesStore())
+      await writeFile(dedupedMarker(key), key, 'utf-8')
+    })
+  }
+  return saved
 }

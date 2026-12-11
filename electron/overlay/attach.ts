@@ -4,8 +4,10 @@ import { mkdir, writeFile } from 'fs/promises'
 import { homedir } from 'os'
 import { basename, dirname, join } from 'path'
 import { Journal, watchContents, type Recording } from './journal'
+import { readPull, setCheck } from './pull'
+import { safeHref } from './pull-text'
 import { redactText } from './redact'
-import { prepareReport, reportArchive, reportFileName, reportMarkdown, type PreparedReport, type ReportSource } from './report'
+import { prepareReport, reportPage, reportFileName, reportMarkdown, type PreparedReport, type ReportSource } from './report'
 
 /**
  * The TryMyDev overlay: a small transparent view on top of a tested application's window,
@@ -117,7 +119,8 @@ export function attachOverlay(
       partition: PARTITION
     }
   })
-  view.setBackgroundColor('#00000000')
+  // The application brings its own Electron: an early WebContentsView has no background to set (wav2bar).
+  if (typeof view.setBackgroundColor === 'function') view.setBackgroundColor('#00000000')
   const contents = view.webContents
   contents.setWindowOpenHandler(() => ({ action: 'deny' }))
   contents.on('will-navigate', (event) => event.preventDefault())
@@ -168,6 +171,19 @@ export function attachOverlay(
     return anchor
   })
 
+  // The pull request's text and its boxes: the same file TryMyDev's window reads.
+  const pull = options.report?.pull
+  ipc.handle('overlay:pull:get', () => (pull ? (readPull(pull) ?? null) : null))
+  ipc.handle('overlay:pull:check', (_event, task: unknown, done: unknown) => {
+    if (!pull) throw new Error('This branch has no pull request text.')
+    return setCheck(pull, task, done)
+  })
+  // A link of the text, in the browser: web addresses only, never a program.
+  ipc.handle('overlay:pull:open', (_event, url: unknown) => {
+    const href = typeof url === 'string' ? safeHref(url) : undefined
+    if (href) void shell.openExternal(href)
+  })
+
   // A report is prepared once — screenshot and journal as they were when the tester asked —
   // then previewed as they type their description, and saved where they choose.
   let prepared: PreparedReport | undefined
@@ -204,15 +220,15 @@ export function attachOverlay(
     const { canceled, filePath } = await dialog.showSaveDialog(window, {
       title: 'Save the bug report',
       defaultPath: join(folder, reportFileName(options.label, prepared.data.at)),
-      filters: [{ name: 'Zip archive', extensions: ['zip'] }]
+      filters: [{ name: 'Web page', extensions: ['html'] }]
     })
     if (canceled || !filePath) return null
-    const archive = reportArchive(
+    const page = reportPage(
       prepared.data,
       describedBy(description),
       screenshot === false ? undefined : prepared.screenshot
     )
-    await writeFile(filePath, archive)
+    await writeFile(filePath, page)
     saved = filePath
     return basename(filePath)
   })
