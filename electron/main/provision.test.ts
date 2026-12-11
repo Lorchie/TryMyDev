@@ -753,7 +753,7 @@ describe('missingElectronBinaries', () => {
   const dirs: string[] = []
   after(() => cleanup(...dirs))
   const folder = (): string => {
-    const dir = realpathSync(tempDir())
+    const dir = realpathSync.native(tempDir())
     dirs.push(dir)
     return dir
   }
