@@ -127,6 +127,8 @@ export const registryPath = (): string => join(rootDir(), 'registry.json')
 /** The registry as it was before its last change. */
 export const registryBackupPath = (): string => join(rootDir(), 'registry.backup.json')
 export const etagsPath = (): string => join(storeDir(), 'github-etags.json')
+/** The last check for a newer TryMyDev (update.ts). */
+export const updatePath = (): string => join(rootDir(), 'update.json')
 export const settingsPath = (): string => join(rootDir(), 'settings.json')
 /** TryMyDev's own log, for what fails outside any branch. */
 export const appLogPath = (): string => join(rootDir(), 'logs', 'main.log')

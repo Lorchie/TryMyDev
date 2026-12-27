@@ -28,6 +28,8 @@ No Node, no Git, no Python, no build tools on their machine — and no CI or ins
 > - **Linux** — make the file executable: `chmod +x TryMyDev.AppImage`.
 >
 > Only download TryMyDev from this repository's [releases](https://github.com/Lorchie/TryMyDev/releases).
+>
+> TryMyDev tells you when a newer version is out (**Settings** → **Updates**); you download and install it yourself.
 
 <br>
 

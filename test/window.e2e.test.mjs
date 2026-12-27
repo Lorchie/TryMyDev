@@ -103,6 +103,8 @@ before(async () => {
       fetchedAt: ''
     })
   )
+  // GitHub was asked just now: nothing is fetched.
+  writeFileSync(join(data, 'update.json'), JSON.stringify({ version: '99.0.0', checkedAt: Date.now() }))
   mkdirSync(join(data, 'apps', 'e2e-drop', 'branches', 'main-00000000', 'checkout'), { recursive: true })
   writeFileSync(join(data, 'apps', 'e2e-drop', 'branches', 'main-00000000', 'checkout', 'main.js'), 'x')
 
@@ -208,6 +210,16 @@ describe('TryMyDev window', () => {
     assert.equal(await evaluate(`document.querySelectorAll('.app-item').length`), before, 'nothing added before a click')
     assert.ok(await click('.dialog button', 'Cancel'))
     await until(() => evaluate(`!document.querySelector('.dialog')`))
+  })
+
+  it('says a newer version is out, until Later', async () => {
+    const text = await until(() => evaluate(`document.querySelector('.notice')?.textContent`))
+    assert.match(text, /TryMyDev 99\.0\.0 is available/)
+    const update = await evaluate(`window.trymydev.update()`)
+    assert.match(update.download, /^https:\/\/github\.com\/Lorchie\/TryMyDev\/releases\/latest/)
+    assert.ok(await click('.notice button', 'Later'))
+    await until(() => evaluate(`!document.querySelector('.notice')`))
+    await until(async () => (await evaluate(`window.trymydev.update()`)) === null)
   })
 
   it('opens Storage and Settings', async () => {

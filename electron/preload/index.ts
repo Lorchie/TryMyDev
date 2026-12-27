@@ -35,6 +35,8 @@ contextBridge.exposeInMainWorld('trymydev', {
   failureSave: (key: string) => ipcRenderer.invoke('report:failureSave', key),
   openIssue: (key: string) => ipcRenderer.invoke('report:openIssue', key),
   version: () => ipcRenderer.invoke('app:version'),
+  update: () => ipcRenderer.invoke('update:get'),
+  updateLater: () => ipcRenderer.invoke('update:later'),
   takeLink: () => ipcRenderer.invoke('link:take'),
   copySystemInfo: () => ipcRenderer.invoke('app:copySystemInfo'),
   applyFix: (key: string, fix: string) => ipcRenderer.invoke('tools:install', key, fix),
