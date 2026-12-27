@@ -1,7 +1,7 @@
 import { execFile, spawn, type ChildProcess } from 'child_process'
 import crossSpawn from 'cross-spawn'
 import { existsSync } from 'fs'
-import { readlink } from 'fs/promises'
+import { readFile, readlink } from 'fs/promises'
 import { basename, delimiter, dirname, extname, isAbsolute, join, sep } from 'path'
 import { promisify } from 'util'
 import { androidAvdDir, androidUserDir, cacheDir, pythonsDir, shimDir } from './paths'
@@ -607,6 +607,15 @@ export async function processStartTime(pid: number): Promise<number | undefined>
         { windowsHide: true, timeout: 20_000 }
       )
       const time = Date.parse(stdout.trim())
+      return Number.isNaN(time) ? undefined : time
+    }
+    if (process.platform === 'linux') {
+      // `ps -o lstart` rounds the start and the boot time to the second: up to 2 s early, enough to take an
+      // application's own relaunch for an older process. /proc counts in hundredths of a second since boot.
+      const [line, uptime] = await Promise.all([readFile(`/proc/${Math.trunc(pid)}/stat`, 'utf-8'), readFile('/proc/uptime', 'utf-8')])
+      // The name, in parentheses, may hold spaces; the start is the 22nd field, the 20th after it.
+      const started = Number(line.slice(line.lastIndexOf(')') + 2).split(' ')[19]) / 100
+      const time = Date.now() - (parseFloat(uptime) - started) * 1000
       return Number.isNaN(time) ? undefined : time
     }
     const { stdout } = await execFileAsync('ps', ['-p', String(Math.trunc(pid)), '-o', 'lstart='], {

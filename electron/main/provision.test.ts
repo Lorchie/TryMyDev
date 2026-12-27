@@ -7,7 +7,7 @@ import { git, UNTRACKED_LIMIT } from './local-git'
 import { BranchLog } from './logger'
 import { manifestHash } from './manifest'
 import { appsDir, checkoutDir, nodeCacheDir, nodeModulesStore } from './paths'
-import { ApprovalRequired, archiveGaps, extractSources, branchBoundPython, commitSources, envFromExample, withLocalSecrets, missingElectronBinaries, nextWay, peerRetry, provision, pythonKeyOf, readState, submodulePaths, type Attempts } from './provision'
+import { ApprovalRequired, archiveGaps, extractSources, branchBoundPython, commitSources, envFromExample, localSecrets, withLocalSecrets, missingElectronBinaries, nextWay, peerRetry, provision, pythonKeyOf, readState, submodulePaths, type Attempts } from './provision'
 import * as registry from './registry'
 import { setGithubToken } from './settings'
 import { cleanup, installFakeNode, platformSlug, tempDir, useUserData } from './testing'
@@ -706,6 +706,26 @@ describe('envFromExample', () => {
       writeFileSync(join(dir, '.env'), 'MINE=1\n')
       await envFromExample(dir, log)
       assert.equal(readFileSync(join(dir, '.env'), 'utf-8'), 'MINE=1\n')
+    } finally {
+      await cleanup(dir)
+    }
+  })
+})
+
+describe('localSecrets', () => {
+  it('gives the application the values written for it, and nothing else of .env', async () => {
+    const dir = tempDir()
+    const log = { line: () => undefined } as unknown as BranchLog
+    try {
+      assert.deepEqual(await localSecrets(dir), {})
+      writeFileSync(join(dir, '.env.example'), 'SECRET_KEY=\nexport JWT_SECRET="change-me"\nSTRIPE_SECRET_KEY=\nPORT=8080\n')
+      await envFromExample(dir, log)
+      const secrets = await localSecrets(dir)
+      assert.deepEqual(Object.keys(secrets), ['SECRET_KEY', 'JWT_SECRET'])
+      assert.match(secrets.SECRET_KEY, /^[0-9a-f]{64}$/)
+      assert.ok(readFileSync(join(dir, '.env'), 'utf-8').includes(secrets.SECRET_KEY))
+      writeFileSync(join(dir, '.env'), 'SECRET_KEY=the tester wrote this\n')
+      assert.deepEqual(await localSecrets(dir), {})
     } finally {
       await cleanup(dir)
     }

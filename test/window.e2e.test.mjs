@@ -58,6 +58,12 @@ const click = (selector, text) =>
     return true
   })()`)
 
+// The dialog before it may still be there: its title is waited for, not read once.
+const titled = async (title, timeout) => {
+  const read = () => evaluate(`document.querySelector('.dialog h2')?.textContent`)
+  await until(async () => (await read()) === title, timeout).catch(async () => assert.equal(await read(), title))
+}
+
 const PULL_BODY = [
   '## Summary',
   '',
@@ -151,7 +157,7 @@ describe('TryMyDev window', () => {
   it('removes an application after confirmation, at once, and its folder soon after', async () => {
     assert.ok(await click('.app-item', 'Drop Me'))
     assert.ok(await click('header button', 'Remove'))
-    assert.equal(await until(() => evaluate(`document.querySelector('.dialog h2')?.textContent`)), 'Remove Drop Me?')
+    await titled('Remove Drop Me?')
     assert.ok(await click('.dialog button.primary', 'Remove'))
 
     await until(() => evaluate(`![...document.querySelectorAll('.app-item')].some((e) => e.textContent.includes('Drop Me'))`), 3_000)
@@ -206,12 +212,12 @@ describe('TryMyDev window', () => {
 
   it('opens Storage and Settings', async () => {
     assert.ok(await click('aside button', 'Storage'))
-    assert.equal(await until(() => evaluate(`document.querySelector('.dialog h2')?.textContent`)), 'Storage')
+    await titled('Storage')
     await until(() => evaluate(`!document.querySelector('.dialog')?.textContent.includes('Measuring')`))
     assert.ok(await click('.dialog button', 'Close'))
 
     assert.ok(await click('aside button', 'Settings'))
-    assert.equal(await until(() => evaluate(`document.querySelector('.dialog h2')?.textContent`)), 'Settings')
+    await titled('Settings')
     await until(() => evaluate(`document.querySelector('.dialog')?.textContent.includes('No token')`))
     assert.ok(await click('.dialog button', 'Done'))
   })
@@ -244,7 +250,7 @@ describe('TryMyDev window', () => {
     await evaluate(`window.trymydev.start(${JSON.stringify(key)})`)
     await until(() => evaluate(`document.querySelector('.dialog .lead')?.textContent`), 30_000)
     assert.ok(await click('.dialog button', 'Edit how it runs'))
-    assert.equal(await until(() => evaluate(`document.querySelector('.dialog h2')?.textContent`)), 'How it runs')
+    await titled('How it runs')
     const template = await until(() => evaluate(`(() => { const v = document.querySelector('.manifest-editor')?.value; return v && v !== 'Reading…' ? v : undefined })()`))
     assert.equal(JSON.parse(template).name, 'unknown-project')
 
@@ -255,7 +261,7 @@ describe('TryMyDev window', () => {
       area.dispatchEvent(new Event('input', { bubbles: true }))
     })()`)
     assert.ok(await click('.dialog button', 'Use and start'))
-    assert.equal(await until(() => evaluate(`document.querySelector('.dialog h2')?.textContent`), 30_000), 'Review before running')
+    await titled('Review before running', 30_000)
     const review = await evaluate(`document.querySelector('.dialog').textContent`)
     assert.match(review, /edited by you/)
     assert.match(review, /setTimeout/)
@@ -284,7 +290,7 @@ describe('TryMyDev window', () => {
     const manifest = { name: 'stacked-project', start: { mode: 'command', run: 'node -e "setTimeout(() => {}, 60000)"' } }
     await evaluate(`window.trymydev.setManifest(${JSON.stringify(app.id)}, ${JSON.stringify(JSON.stringify(manifest))})`)
     await evaluate(`window.trymydev.start(${JSON.stringify(app.key)})`)
-    assert.equal(await until(() => evaluate(`document.querySelector('.dialog h2')?.textContent`), 30_000), 'Review before running')
+    await titled('Review before running', 30_000)
     assert.equal(await evaluate(`document.querySelectorAll('.dialog').length`), 1)
     assert.ok(await click('.dialog button', 'Cancel'))
   })
@@ -303,7 +309,7 @@ describe('TryMyDev window', () => {
     await evaluate(`window.trymydev.addApp(${JSON.stringify(repo)})`)
     const key = await until(() => evaluate(`window.trymydev.list().then((apps) => apps.flatMap((a) => a.branches).find((b) => b.name.includes('curl-project'))?.key)`))
     await evaluate(`window.trymydev.start(${JSON.stringify(key)})`)
-    assert.equal(await until(() => evaluate(`document.querySelector('.dialog h2')?.textContent`), 30_000), 'Review before running')
+    await titled('Review before running', 30_000)
     const review = await evaluate(`document.querySelector('.dialog').textContent`)
     assert.match(review, /looks like what malware does in one place/)
     assert.match(review, /package\.json:\d+ — Downloads something and runs it/)

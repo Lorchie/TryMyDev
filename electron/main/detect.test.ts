@@ -270,6 +270,48 @@ describe('detectManifest — Python', () => {
     assert.deepEqual(m.cacheKeys?.python, ['api/requirements.txt'])
   })
 
+  it("takes the developers' requirements where the root file only installs production's (bakerydemo)", () => {
+    const files = {
+      'requirements.txt': '# Heroku\n-r requirements/production.txt\n',
+      'requirements/base.txt': 'Django>=6.0\n',
+      'requirements/production.txt': '-r base.txt\nuwsgi\n',
+      'manage.py': ''
+    }
+    const m = detectManifest(project({ ...files, 'requirements/development.txt': '-r base.txt\nruff\n' }), 'o/r')
+    assert.deepEqual(m.install, [{ run: 'pip install -r requirements/development.txt' }])
+    assert.deepEqual(m.cacheKeys?.python, ['requirements/development.txt', 'requirements/base.txt'], 'what it includes is a key too')
+    assert.deepEqual(detectManifest(project(files), 'o/r').install, [{ run: 'pip install -r requirements.txt' }], 'nothing for developers')
+  })
+
+  it('takes a requirements/ folder where nothing else lists dependencies', () => {
+    const files = { 'requirements/base.txt': 'flask\n', 'app.py': '' }
+    assert.deepEqual(detectManifest(project(files), 'o/r').install, [{ run: 'pip install -r requirements/base.txt' }])
+    const tools = { ...files, 'requirements/local.txt': '-r base.txt\n', 'pyproject.toml': '[tool.ruff]\nline-length = 100\n' }
+    assert.deepEqual(detectManifest(project(tools), 'o/r').install, [{ run: 'pip install -r requirements/local.txt' }])
+    const listed = { ...files, 'pyproject.toml': '[project]\nname = "a"\ndependencies = ["flask"]\n' }
+    assert.deepEqual(detectManifest(project(listed), 'o/r').install, [{ run: 'pip install -r pyproject.toml' }])
+  })
+
+  it('never follows an include out of the project, nor round in circles', () => {
+    const m = detectManifest(project({ 'requirements.txt': '-r ../../secret.txt\n-r more.txt\n', 'more.txt': '-r requirements.txt\n', 'app.py': '' }), 'o/r')
+    assert.deepEqual(m.cacheKeys?.python, ['requirements.txt', 'more.txt'])
+  })
+
+  it('serves a Flask application made by a package, as its tutorial does (cinemaempoa)', () => {
+    const m = detectManifest(
+      project({
+        'requirements.txt': 'flask\n',
+        'flaskr/__init__.py': 'def create_app():\n    return Flask(__name__)\n',
+        'tests/__init__.py': 'app = create_app()\n',
+        'conftest.py': 'app = create_app()\n',
+        'scrape.py': "if __name__ == '__main__': run()\n"
+      }),
+      'o/r'
+    )
+    assert.deepEqual(m.start, { mode: 'web', run: 'python -m flask run --port {port}', port: 5000 })
+    assert.deepEqual(m.env, { FLASK_APP: 'flaskr' })
+  })
+
   it('installs a pyproject.toml project, keyed on uv.lock too', () => {
     const m = detectManifest(
       project({ 'pyproject.toml': '[project]\ndependencies = ["fastapi"]', 'uv.lock': '', 'main.py': '' }),
