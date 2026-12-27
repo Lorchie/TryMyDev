@@ -1,19 +1,28 @@
 name: Pull requests go to dev
 # main is the default branch, for visitors, so GitHub offers it as the target. Only dev goes to main.
-# pull_request_target gives forks' pull requests a token that can write: never check out or run their code here.
+# On a schedule: GitHub blocks pull_request_target on public repositories, and a fork's own events get a
+# read-only token. Nothing from a pull request is checked out or run.
 on:
-  pull_request_target:
-    types: [opened, reopened]
-    branches: [main]
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
 permissions:
   pull-requests: write
 jobs:
   retarget:
-    if: github.event.pull_request.head.ref != 'dev' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     steps:
-      - run: gh api -X PATCH "repos/$REPO/pulls/$NUMBER" -f base=dev --silent
+      - shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          numbers=$(gh api --paginate "repos/$REPO/pulls?state=open&base=main&per_page=100" \
+            --jq '.[] | select((.head.ref == "dev" and .head.repo.full_name == env.REPO) | not) | .number')
+          for number in $numbers; do
+            if gh api -X PATCH "repos/$REPO/pulls/$number" -f base=dev --silent; then
+              echo "Pull request #$number now goes to dev"
+            else
+              echo "::warning::Pull request #$number could not be sent to dev"
+            fi
+          done
