@@ -39,6 +39,7 @@
     document.getElementById('name').textContent = name;
     document.getElementById('kind').textContent = kind;
     document.getElementById('open').setAttribute('href', 'trymydev://open?url=' + encodeURIComponent(url.replace(/\/$/, '')));
+    document.getElementById('source').setAttribute('href', url);
     document.title = name + ' · Try in TryMyDev';
   }
 
