@@ -108,11 +108,11 @@ describe('agent access', () => {
 describe('preferences', () => {
   it('are on until switched off, and kept beside the token', () => {
     writeJson(settingsPath(), { githubToken: 'sealed' })
-    assert.deepEqual(preferences(), { autoCleanup: true, overlay: true, agent: false })
-    assert.deepEqual(setPreference('overlay', false), { autoCleanup: true, overlay: false, agent: false })
-    assert.deepEqual(setPreference('autoCleanup', false), { autoCleanup: false, overlay: false, agent: false })
+    assert.deepEqual(preferences(), { autoCleanup: true, overlay: true, agent: false, updates: true })
+    assert.deepEqual(setPreference('overlay', false), { autoCleanup: true, overlay: false, agent: false, updates: true })
+    assert.deepEqual(setPreference('autoCleanup', false), { autoCleanup: false, overlay: false, agent: false, updates: true })
     assert.equal(JSON.parse(readFileSync(settingsPath(), 'utf-8')).githubToken, 'sealed')
-    assert.deepEqual(setPreference('overlay', true), { autoCleanup: false, overlay: true, agent: false })
+    assert.deepEqual(setPreference('overlay', true), { autoCleanup: false, overlay: true, agent: false, updates: true })
   })
 
   it('refuses a name or a value it does not know', () => {

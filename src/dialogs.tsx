@@ -1096,10 +1096,11 @@ export function StorageDialog({ onClose }: { onClose: () => void }): JSX.Element
 
 const THEME_LABEL: Record<Theme, string> = { system: `Match ${systemName()}`, dark: 'Dark', light: 'Light' }
 
-const pick = (settings: Settings): Pick<Settings, 'autoCleanup' | 'overlay' | 'agent' | 'agentError' | 'theme'> => ({
+const pick = (settings: Settings): Pick<Settings, 'autoCleanup' | 'overlay' | 'agent' | 'updates' | 'agentError' | 'theme'> => ({
   autoCleanup: settings.autoCleanup,
   overlay: settings.overlay,
   agent: settings.agent,
+  updates: settings.updates,
   agentError: settings.agentError,
   theme: settings.theme
 })
@@ -1125,7 +1126,7 @@ export function SettingsDialog({ onClose }: { onClose: () => void }): JSX.Elemen
     })
   }, [])
 
-  const toggle = async (name: 'autoCleanup' | 'overlay' | 'agent', value: boolean): Promise<void> => {
+  const toggle = async (name: 'autoCleanup' | 'overlay' | 'agent' | 'updates', value: boolean): Promise<void> => {
     setAgentNote(null)
     try {
       setPrefs(pick(await window.trymydev.setPreference(name, value)))
@@ -1154,7 +1155,7 @@ export function SettingsDialog({ onClose }: { onClose: () => void }): JSX.Elemen
     }
   }
 
-  const switches: { name: 'autoCleanup' | 'overlay' | 'agent'; section: string; label: string; desc: string }[] = [
+  const switches: { name: 'autoCleanup' | 'overlay' | 'agent' | 'updates'; section: string; label: string; desc: string }[] = [
     {
       name: 'autoCleanup',
       section: 'Storage',
@@ -1172,6 +1173,12 @@ export function SettingsDialog({ onClose }: { onClose: () => void }): JSX.Elemen
       section: 'Agent access',
       label: 'Let an AI agent test the applications',
       desc: 'Claude Code, Codex, Claude Desktop, Cursor or another MCP client on this computer can start branches, click and type in them, read errors and write bug reports. It can never approve commands. Needs the tools button, and applies to branches started from now on.'
+    },
+    {
+      name: 'updates',
+      section: 'Updates',
+      label: 'Tell me when a new version is out',
+      desc: 'Asks GitHub once a day, when TryMyDev starts. Nothing is downloaded or installed until you do it.'
     }
   ]
 

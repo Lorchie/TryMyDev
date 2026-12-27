@@ -111,6 +111,15 @@ export interface ExternalClient {
   where: string
 }
 
+export interface Update {
+  version: string
+  current: string
+  /** The installer for this system. */
+  download: string
+  /** The release's page. */
+  notes: string
+}
+
 export interface Settings {
   githubToken: boolean
   /** GitHub answered 401 to the saved token since TryMyDev started: requests go anonymously. */
@@ -121,6 +130,8 @@ export interface Settings {
   overlay: boolean
   /** An agent may drive the applications TryMyDev starts. */
   agent: boolean
+  /** GitHub is asked once a day whether a newer TryMyDev is out. */
+  updates: boolean
   /** Why agent access, switched on, is not listening. */
   agentError?: string
   theme: Theme
@@ -170,6 +181,9 @@ export interface Api {
   /** Opens the "won't start" issue form, filled; `copied` when the whole report went to the clipboard instead. */
   openIssue: (key: string) => Promise<{ reported: boolean; copied: boolean }>
   version: () => Promise<string>
+  /** A newer TryMyDev, when there is one to tell; "Later" keeps quiet for a day. */
+  update: () => Promise<Update | null>
+  updateLater: () => Promise<void>
   /** TryMyDev's version, the system and the GPU, masked, to the clipboard. */
   copySystemInfo: () => Promise<void>
   applyFix: (key: string, fix: 'build-tools' | 'rust' | 'long-paths') => Promise<string>
@@ -184,7 +198,7 @@ export interface Api {
   prune: () => Promise<number>
   getSettings: () => Promise<Settings>
   setGithubToken: (token: string | null) => Promise<Settings & { limit?: number }>
-  setPreference: (name: 'autoCleanup' | 'overlay' | 'agent', value: boolean) => Promise<Settings>
+  setPreference: (name: 'autoCleanup' | 'overlay' | 'agent' | 'updates', value: boolean) => Promise<Settings>
   setTheme: (theme: Theme) => Promise<Settings>
   renewAgentToken: () => Promise<void>
   /** A pull request's text and the tester's ticks, or null for a branch that is none. */

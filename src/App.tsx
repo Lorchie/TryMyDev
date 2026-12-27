@@ -17,7 +17,7 @@ import {
   StorageDialog,
   type Confirmation
 } from './dialogs'
-import type { AppView, Approval, BranchView, FolderView, JobError, JobEvent } from './env'
+import type { AppView, Approval, BranchView, FolderView, JobError, JobEvent, Update } from './env'
 import { Mark } from './Mark'
 import { ShortcutButton } from './ShortcutButton'
 import { PullPanel } from './PullPanel'
@@ -70,6 +70,13 @@ function queueApproval(queue: PendingApproval[], next: { key: string; approval: 
 }
 
 /** Projects measured to start unattended, one of each kind: they only fill the Add box. */
+/** What to do with the downloaded file, per system. */
+const INSTALL_UPDATE: Record<string, string> = {
+  win32: 'Open the downloaded file: it closes TryMyDev and replaces this version.',
+  darwin: 'Quit TryMyDev, open the downloaded file and drag the new version over this one in Applications.',
+  linux: 'Quit TryMyDev, make the downloaded file executable and use it in place of this one.'
+}
+
 const EXAMPLES = [
   { name: 'Excalidraw', kind: 'Web app · Vite', url: 'https://github.com/excalidraw/excalidraw' },
   { name: 'Heynote', kind: 'Desktop app · Electron', url: 'https://github.com/heyman/heynote' },
@@ -89,6 +96,7 @@ export default function App(): JSX.Element {
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [notification, setNotification] = useState<Notification | null>(null)
+  const [update, setUpdate] = useState<Update | null>(null)
   /** Applications with a branch that became ready while the tester looked elsewhere. */
   const [unseen, setUnseen] = useState<Set<string>>(new Set())
   const [adding, setAdding] = useState(false)
@@ -130,6 +138,7 @@ export default function App(): JSX.Element {
   useEffect(() => {
     void reload()
     void window.trymydev.refresh(undefined, true).then(setApps)
+    void window.trymydev.update().then(setUpdate)
     // Measuring walks every folder: it waits until the window is drawn.
     const timer = setTimeout(measure, 1500)
     let remeasure: ReturnType<typeof setTimeout> | undefined
@@ -323,6 +332,40 @@ export default function App(): JSX.Element {
       </main>
 
       <div className="corner">
+        {update && (
+          <div className="notice" role="status">
+            <div className="notice-from">
+              <Mark size={16} />
+              TryMyDev · update
+            </div>
+            <div className="notice-body">
+              <div>
+                <strong>TryMyDev {update.version} is available</strong>
+                <span>
+                  You have {update.current}. {INSTALL_UPDATE[window.trymydev.platform]} Your applications and settings
+                  are kept.
+                </span>
+              </div>
+            </div>
+            <div className="notice-actions">
+              <button className="ghost small" onClick={() => void window.trymydev.openExternal(update.notes)}>
+                What's new
+              </button>
+              <button
+                className="ghost small"
+                onClick={() => {
+                  setUpdate(null)
+                  void window.trymydev.updateLater()
+                }}
+              >
+                Later
+              </button>
+              <button className="primary small" onClick={() => void window.trymydev.openExternal(update.download)}>
+                Download
+              </button>
+            </div>
+          </div>
+        )}
         {notification && (
           <div className="notice" role="status" aria-live="polite">
             <div className="notice-from">
