@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict'
 import { copyFileSync, linkSync, mkdirSync, mkdtempSync } from 'fs'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
@@ -29,6 +30,32 @@ export async function until(check: () => boolean | Promise<boolean>, timeout = 1
     if (Date.now() > deadline) throw new Error('Timed out waiting for a condition')
     await new Promise((r) => setTimeout(r, 50))
   }
+}
+
+/**
+ * Fails when reading `text` takes a time growing faster than its length. A slow machine passes: beyond `quick` ms, the
+ * text is compared with its two ends, a quarter of it — 4 times the time when linear, 16 when quadratic.
+ */
+export function assertLinear(name: string, text: string, read: (text: string) => unknown, quick = 500): void {
+  const time = (input: string): number => {
+    const start = performance.now()
+    read(input)
+    return performance.now() - start
+  }
+  const first = time(text)
+  if (first < quick) return
+  assert.ok(first < quick * 10, `${name} took ${Math.round(first)} ms`)
+  const end = Math.ceil(text.length / 8)
+  const short = text.slice(0, end) + text.slice(-end)
+  // The best of three, and up to three comparisons: another program slows a run down, nothing speeds one up.
+  const best = (input: string): number => Math.min(time(input), time(input), time(input))
+  const growths: string[] = []
+  while (growths.length < 3) {
+    const growth = best(text) / best(short)
+    if (growth < 8) return
+    growths.push(growth.toFixed(1))
+  }
+  assert.fail(`${name} took ${Math.round(first)} ms, ${growths.join(', ')} times a text 4 times shorter`)
 }
 
 export const platformSlug = `${
