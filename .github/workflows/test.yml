@@ -1,8 +1,20 @@
 name: Tests
 
+# A pull request is tested once, on its own; main after each merge; a tag by the Release workflow, which
+# calls this one and publishes nothing unless it passes.
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+# A newer commit of a pull request stops the older one's tests: macOS runners are scarce.
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -11,9 +23,6 @@ jobs:
       matrix:
         os: [windows-latest, macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
-    env:
-      # The unit tests never start Electron itself.
-      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -23,3 +32,15 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      # The application itself, opened and driven on each system.
+      - name: Window tests
+        if: runner.os != 'Linux'
+        run: npm run test:e2e
+        timeout-minutes: 10
+      - name: Window tests (Linux)
+        if: runner.os == 'Linux'
+        # Ubuntu's AppArmor stops Chromium's sandbox for an Electron outside /opt.
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          xvfb-run -a npm run test:e2e
+        timeout-minutes: 10
