@@ -13,6 +13,8 @@ import { after, before, describe, it } from 'node:test'
 const require = createRequire(import.meta.url)
 const electron = require('electron')
 const root = fileURLToPath(new URL('..', import.meta.url))
+// Electron.app/Contents/MacOS/Electron on macOS, its archives in Contents/Resources.
+const electronResources = process.platform === 'darwin' ? join(dirname(electron), '..', 'Resources') : join(dirname(electron), 'resources')
 const PORT = 9339
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -334,7 +336,7 @@ describe('TryMyDev window', () => {
     // What an install leaves in a checkout: the project's own Electron, with its archive.
     const resources = join(checkout(), 'node_modules', 'electron', 'dist', 'resources')
     mkdirSync(resources, { recursive: true })
-    copyFileSync(join(dirname(electron), 'resources', 'default_app.asar'), join(resources, 'default_app.asar'))
+    copyFileSync(join(electronResources, 'default_app.asar'), join(resources, 'default_app.asar'))
     assert.ok(await click('.dialog button', 'Close'))
     await until(gone)
 

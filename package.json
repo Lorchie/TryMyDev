@@ -11,7 +11,7 @@
     "build": "electron-vite build",
     "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.web.json --noEmit",
     "test": "node --test --test-timeout=120000 --experimental-strip-types --disable-warning=ExperimentalWarning --import ./test/register.mjs \"electron/**/*.test.ts\"",
-    "test:e2e": "electron-vite build && node --test test/window.e2e.test.mjs test/overlay.e2e.test.mjs && node --test --experimental-strip-types --disable-warning=ExperimentalWarning --import ./test/register.mjs test/agent.e2e.test.ts",
+    "test:e2e": "node node_modules/electron/install.js && electron-vite build && node --test test/window.e2e.test.mjs test/overlay.e2e.test.mjs && node --test --experimental-strip-types --disable-warning=ExperimentalWarning --import ./test/register.mjs test/agent.e2e.test.ts",
     "icons": "electron build/icons.cjs",
     "package": "cross-env CSC_IDENTITY_AUTO_DISCOVERY=false npm run build && electron-builder",
     "package:mac": "cross-env CSC_IDENTITY_AUTO_DISCOVERY=false npm run build && electron-builder --mac --arm64",
