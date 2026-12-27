@@ -4,7 +4,7 @@ name: Pull requests go to dev
 # read-only token. Nothing from a pull request is checked out or run.
 on:
   schedule:
-    - cron: '17 * * * *'
+    - cron: '17 5 * * *'
   workflow_dispatch:
 permissions:
   pull-requests: write
