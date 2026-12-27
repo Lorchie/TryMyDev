@@ -3,9 +3,13 @@ on:
   pull_request:
     types: [opened, reopened]
 permissions:
+  contents: read
   pull-requests: write
 jobs:
   comment:
     runs-on: ubuntu-latest
     steps:
-      - uses: Lorchie/TryMyDev@main
+      # This repository runs its own copy, so a pull request changing the action tests it.
+      # Other repositories use Lorchie/TryMyDev@main (docs/github-action.md).
+      - uses: actions/checkout@v4
+      - uses: ./

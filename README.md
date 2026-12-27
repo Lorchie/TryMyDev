@@ -212,7 +212,8 @@ npm run package        # installers
 npx electron . --start=owner/project@my-branch   # open one branch directly (TryMyDev.exe --start=… once installed)
 ```
 
-A `v*` tag builds the three installers on GitHub Actions and attaches them to a release.
+Work goes to the `dev` branch, then to `main` through a pull request: `main` is what the web page and the
+GitHub Action serve. A `v*` tag builds the three installers on GitHub Actions and attaches them to a release.
 
 ## License
 
