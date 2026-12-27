@@ -1,0 +1,11 @@
+name: Try in TryMyDev
+on:
+  pull_request:
+    types: [opened, reopened]
+permissions:
+  pull-requests: write
+jobs:
+  comment:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: Lorchie/TryMyDev@main
