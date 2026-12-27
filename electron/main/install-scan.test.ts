@@ -3,7 +3,7 @@ import { mkdirSync, symlinkSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
 import { after, describe, it } from 'node:test'
 import { RULES, scanInstallCode } from './install-scan'
-import { cleanup, tempDir } from './testing'
+import { assertLinear, cleanup, tempDir } from './testing'
 
 const dirs: string[] = []
 after(() => cleanup(...dirs))
@@ -69,11 +69,7 @@ describe('install code rules', () => {
       '//a.'.repeat(250_000),
       '_0x12345 '.repeat(100_000)
     ]
-    for (const text of inputs) {
-      const start = performance.now()
-      ruleOf(text)
-      assert.ok(performance.now() - start < 500, `${text.slice(0, 12)}… took ${Math.round(performance.now() - start)} ms`)
-    }
+    for (const text of inputs) assertLinear(text.slice(0, 12), text, ruleOf)
   })
 })
 
