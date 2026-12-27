@@ -110,7 +110,7 @@ function detectHere(checkout: string, fallbackName: string): Manifest {
   // Django serves its pages from a database it creates itself: without `migrate` every page is an error. A database
   // the project expects elsewhere (Postgres) fails here, and the start without the build is tried next.
   if (python && existsSync(join(checkout, 'manage.py'))) build.push({ run: 'python manage.py migrate --noinput' })
-  const pythonNeeds = pythonDeps(checkout, hints.requirements)
+  const pythonNeeds = pythonDeps(checkout, [...hints.requirements, ...(python?.keys ?? []).filter((key) => key.endsWith('.txt'))])
   const flask = python ? flaskApp(checkout, pythonNeeds) : undefined
   const [start, ...others] = startsOf(checkout, pkg, tool ?? 'npm', hints, pythonNeeds, flask)
   // One package whose first start is its own dev server serves its sources, not its production build: chartdb's

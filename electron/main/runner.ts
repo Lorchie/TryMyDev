@@ -421,7 +421,7 @@ function followRelaunches(
   return ended
 }
 
-/** `ps -o lstart` gives whole seconds. */
+/** macOS's `ps -o lstart` gives whole seconds. */
 const START_TIME_SLACK_MS = 1_500
 
 /**

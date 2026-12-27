@@ -184,6 +184,7 @@ export async function provision(
       if (!prebuilt && toolchain.node) await fetchElectronBinaries(checkout, toolchain, log, signal)
       // An example name learnt since the build (`.env.default`) reaches checkouts built before.
       await envFromExample(checkout, log)
+      toolchain.env = { ...(await localSecrets(checkout)), ...toolchain.env }
       emit('done', `Already up to date (${sha.slice(0, 7)}) — starting now`)
       const way = Math.min(state.way ?? 0, waysOf(manifest).length - 1)
       return { checkout, manifest, way, attempts: attempted(manifest, way), state, toolchain }
@@ -251,6 +252,7 @@ export async function provision(
   const gitlinks = submodules.length && branch.kind === 'github' ? await submoduleCommits(branch, sha, submodules) : {}
   await commitSources(checkout, sha, toolchain, log, gitlinks)
   await envFromExample(checkout, log)
+  toolchain.env = { ...(await localSecrets(checkout)), ...toolchain.env }
 
   await linkShares(app.id, checkout, manifest)
 
@@ -1060,6 +1062,19 @@ export function withLocalSecrets(example: string): { text: string; filled: strin
     return `${head}${quote}${randomBytes(32).toString('hex')}${quote}${comment}`
   })
   return { text, filled }
+}
+
+/**
+ * The random values `envFromExample` wrote, for applications that never read `.env` (flask-mvc has no python-dotenv
+ * and stops without SECRET_KEY): their environment gets them too. Nothing else of `.env` is passed.
+ */
+export async function localSecrets(checkout: string): Promise<Record<string, string>> {
+  const example = ENV_EXAMPLES.find((name) => existsSync(join(checkout, name)))
+  if (!example || !existsSync(join(checkout, '.env'))) return {}
+  const { filled } = withLocalSecrets(await readFile(join(checkout, example), 'utf-8'))
+  const written = await readFile(join(checkout, '.env'), 'utf-8')
+  const values = [...written.matchAll(/^[ \t]*(?:export[ \t]+)?([A-Z][A-Z0-9_]*)[ \t]*=[ \t]*["']?([0-9a-f]{64})["']?(?![^\s#])/gm)]
+  return Object.fromEntries(values.filter(([, name]) => filled.includes(name)).map(([, name, value]) => [name, value]))
 }
 
 /** Heavy directories that belong to the application rather than to one branch. */
