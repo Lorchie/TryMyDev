@@ -41,6 +41,7 @@ import { addResolved, appFor, resolveInput } from './sources'
 import { refLabel, sourceName } from './source-url'
 import { prune, usage } from './storage'
 import type { App, Branch, Manifest } from './types'
+import { availableUpdate, postponeUpdate } from './update'
 
 export type BranchView = Branch & {
   /** `owner/repo`, or the folder of a local clone. */
@@ -444,6 +445,8 @@ export function registerIpc(getWindow: () => BrowserWindow | null, home: string)
     return shell.openPath(path)
   })
   handle('app:version', () => electronApp.getVersion())
+  handle('update:get', () => availableUpdate())
+  handle('update:later', () => postponeUpdate())
   // A `trymydev://` link's GitHub address, once: it only fills the Add box.
   handle('link:take', () => takeLink())
   handle('app:copySystemInfo', async () => clipboard.writeText(await systemInfo()))

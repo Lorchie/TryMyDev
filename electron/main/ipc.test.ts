@@ -146,6 +146,7 @@ describe('IPC', () => {
       autoCleanup: true,
       overlay: true,
       agent: false,
+      updates: true,
       theme: 'dark'
     })
     assert.deepEqual(await call('settings:setPreference', 7, 'overlay', false), {
@@ -154,6 +155,7 @@ describe('IPC', () => {
       autoCleanup: true,
       overlay: false,
       agent: false,
+      updates: true,
       theme: 'dark'
     })
     await assert.rejects(call('settings:setPreference', 7, 'githubToken', true), /Unknown setting/)

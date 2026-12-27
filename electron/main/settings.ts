@@ -9,6 +9,7 @@ interface SettingsFile {
   autoCleanup?: boolean
   overlay?: boolean
   agent?: boolean
+  updates?: boolean
   theme?: Theme
   /** Sealed like the GitHub token. */
   agentToken?: string
@@ -22,9 +23,11 @@ export interface Preferences {
   overlay: boolean
   /** An agent — Claude Code, say — may drive the applications TryMyDev starts. */
   agent: boolean
+  /** GitHub is asked once a day whether a newer TryMyDev is out. */
+  updates: boolean
 }
 
-export const PREFERENCE_NAMES = ['autoCleanup', 'overlay', 'agent'] as const
+export const PREFERENCE_NAMES = ['autoCleanup', 'overlay', 'agent', 'updates'] as const
 
 /** How the TryMyDev window looks: Electron's own names, so it is handed to `nativeTheme` as it is. */
 export type Theme = 'system' | 'dark' | 'light'
@@ -46,7 +49,7 @@ export function setTheme(value: Theme): Theme {
 
 export function preferences(): Preferences {
   const file = readJson<SettingsFile>(settingsPath(), {})
-  return { autoCleanup: file.autoCleanup !== false, overlay: file.overlay !== false, agent: file.agent === true }
+  return { autoCleanup: file.autoCleanup !== false, overlay: file.overlay !== false, agent: file.agent === true, updates: file.updates !== false }
 }
 
 export function setPreference(name: keyof Preferences, value: boolean): Preferences {
