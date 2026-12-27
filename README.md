@@ -18,7 +18,7 @@ No Node, no Git, no Python, no build tools on their machine — and no CI or ins
 [**Download for Windows**](https://github.com/Lorchie/TryMyDev/releases/latest/download/TryMyDev-Setup.exe) ·
 [macOS](https://github.com/Lorchie/TryMyDev/releases/latest/download/TryMyDev-arm64.dmg) ·
 [Linux](https://github.com/Lorchie/TryMyDev/releases/latest/download/TryMyDev.AppImage)
-<sub>(macOS and Linux builds are untested — reports welcome)</sub>
+<sub>(macOS 13 or later, Apple Silicon. macOS and Linux builds are untested — reports welcome)</sub>
 
 > [!WARNING]
 > **The installers are not code-signed yet**, so your system warns you the first time:

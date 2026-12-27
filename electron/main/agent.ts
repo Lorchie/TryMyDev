@@ -51,7 +51,8 @@ import { PRODUCT } from './types'
  * Settings; every request carries the token shown there. It never approves a manifest.
  */
 
-export const AGENT_PORT = 47821
+/** The tests take another: a TryMyDev open on the same computer holds this one. */
+export const AGENT_PORT = Number(process.env['TRYMYDEV_AGENT_PORT']) || 47821
 /** Proposals an agent may make for one branch while agent access stays on: a loop is a person's call. */
 export const PROPOSALS_PER_BRANCH = 5
 const TEST_PROMPT = 'test_branch'
