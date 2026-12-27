@@ -1,0 +1,15 @@
+name: Try in TryMyDev
+on:
+  pull_request:
+    types: [opened, reopened]
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  comment:
+    runs-on: ubuntu-latest
+    steps:
+      # This repository runs its own copy, so a pull request changing the action tests it.
+      # Other repositories use Lorchie/TryMyDev@main (docs/github-action.md).
+      - uses: actions/checkout@v7
+      - uses: ./

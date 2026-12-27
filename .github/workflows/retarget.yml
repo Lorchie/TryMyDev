@@ -1,0 +1,19 @@
+name: Pull requests go to dev
+# main is the default branch, for visitors, so GitHub offers it as the target. Only dev goes to main.
+# pull_request_target gives forks' pull requests a token that can write: never check out or run their code here.
+on:
+  pull_request_target:
+    types: [opened, reopened]
+    branches: [main]
+permissions:
+  pull-requests: write
+jobs:
+  retarget:
+    if: github.event.pull_request.head.ref != 'dev' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - run: gh api -X PATCH "repos/$REPO/pulls/$NUMBER" -f base=dev --silent
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}
