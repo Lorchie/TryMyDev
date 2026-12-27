@@ -12,7 +12,14 @@ permissions:
   contents: write
 
 jobs:
+  # Nothing is published unless the tests pass on the three systems. A runner GitHub never gave: re-run the failed jobs.
+  tests:
+    uses: ./.github/workflows/test.yml
+    permissions:
+      contents: read
+
   create-release:
+    needs: tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -46,7 +53,6 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      # The unit tests run in the Tests workflow on every push, this tag's included.
       - run: npm run typecheck
       - name: Build and package
         shell: bash
