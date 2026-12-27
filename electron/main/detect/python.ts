@@ -1,6 +1,6 @@
 /** Python projects: what to install, which interpreter, and how such a project starts. */
 import { existsSync } from 'fs'
-import { join } from 'path'
+import { join, posix } from 'path'
 import { cudaIndex } from '../machine'
 import { PYTHON_DEFAULT } from '../runtimes/python'
 import type { StartSpec, Step } from '../types'
@@ -15,6 +15,42 @@ interface PythonProject {
 export const PYTHON_ENTRIES = ['main.py', 'app.py', 'server.py', 'webui.py']
 /** Where a Python project lists what it needs, the usual places first. */
 const REQUIREMENT_FILES = ['requirements.txt', 'api/requirements.txt', 'pyproject.toml']
+
+/** In a `requirements/` folder, what a developer installs, then what every machine does. */
+const FOLDER_REQUIREMENTS = ['local', 'development', 'dev', 'base', 'common', 'requirements'].map((name) => `requirements/${name}.txt`)
+const FOR_DEVELOPERS = 3
+
+/** The files a requirement file includes (`-r base.txt`), itself first: a change in any of them changes the environment. */
+function withIncludes(checkout: string, file: string): string[] {
+  const files = [file]
+  for (let i = 0; i < files.length && files.length < 20; i++) {
+    for (const [, name] of (readText(checkout, files[i]) ?? '').matchAll(/^[ \t]*(?:-r|--requirement)[ \t]+([\w./-]+)/gm)) {
+      const path = posix.join(posix.dirname(files[i]), name)
+      if (INSIDE.test(path) && !files.includes(path) && existsSync(join(checkout, path))) files.push(path)
+    }
+  }
+  return files
+}
+
+/**
+ * The file listing what the project needs. A root file that only includes the production one (bakerydemo, Heroku's
+ * layout) asks for servers and databases nobody has here, uwsgi even fails on Windows: the developers' file instead.
+ * A pyproject.toml without dependencies only configures tools: the `requirements/` folder beside it says more.
+ */
+function requirementFile(checkout: string): string | undefined {
+  const inFolder = FOLDER_REQUIREMENTS.filter((f) => existsSync(join(checkout, f)))
+  const usual = REQUIREMENT_FILES.find((f) => existsSync(join(checkout, f)))
+  if (usual === 'requirements.txt') {
+    const lines = (readText(checkout, usual) ?? '').split(/\r?\n/).map((line) => line.trim()).filter((line) => line && !line.startsWith('#'))
+    const production = lines.length > 0 && lines.every((line) => /^-r\s+[\w./-]*prod(?:uction)?\.txt$/.test(line))
+    return (production && inFolder.find((f) => FOLDER_REQUIREMENTS.indexOf(f) < FOR_DEVELOPERS)) || usual
+  }
+  if (usual === 'pyproject.toml' && inFolder.length > 0) {
+    const lists = /^[ \t]*dependencies[ \t]*=|^\[tool\.poetry\.dependencies\]/m.test(readText(checkout, usual) ?? '')
+    return lists ? usual : inFolder[0]
+  }
+  return usual ?? inFolder[0]
+}
 
 const TORCH_PACKAGES = ['torch', 'torchvision', 'torchaudio']
 
@@ -74,7 +110,7 @@ export function pythonLine(range: string, fallback = PYTHON_DEFAULT): string | u
  * resolve together.
  */
 export function pythonProject(checkout: string, named: string[] = []): PythonProject | undefined {
-  const usual = REQUIREMENT_FILES.find((f) => existsSync(join(checkout, f)))
+  const usual = requirementFile(checkout)
   const files = [...new Set([...(usual ? [usual] : []), ...named])]
   // Only a setup.py (TerraCraft): pip installs the project and what it requires.
   if (files.length === 0 && existsSync(join(checkout, 'setup.py'))) return { install: [{ run: 'pip install .' }], keys: ['setup.py'] }
@@ -112,7 +148,30 @@ export function pythonProject(checkout: string, named: string[] = []): PythonPro
   if (sources.length > 0) install.push({ run: `pip install ${sources.map((file) => `-r ${file}`).join(' ')}` })
   if (poetryOnly || readsOwnMetadata(checkout)) install.push({ run: 'pip install -e .' })
 
-  return { install, keys: [...files, ...(existsSync(join(checkout, 'uv.lock')) ? ['uv.lock'] : [])] }
+  return { install, keys: [...new Set(files.flatMap((file) => withIncludes(checkout, file))), ...(existsSync(join(checkout, 'uv.lock')) ? ['uv.lock'] : [])] }
+}
+
+/** Dependency groups and extras named after an application, not after a developer's tools or one provider. */
+const APP_GROUP = /^(?:web|webui|website|app|server|gui|ui|demo)$/i
+
+/**
+ * What pyproject.toml declares for its application apart from the package's own dependencies (nicegui's `website`
+ * group, a `web` extra): one more install, for when the application does not start without it. The extras are read
+ * from pyproject.toml, not from an editable install, which would tie a shared environment to one branch's folder.
+ */
+export function declaredForApp(checkout: string): Step | undefined {
+  const names = { extra: [] as string[], group: [] as string[] }
+  let kind: keyof typeof names | undefined
+  for (const line of (readText(checkout, 'pyproject.toml') ?? '').split(/\r?\n/)) {
+    if (line.startsWith('[')) kind = /^\[dependency-groups\]/.test(line) ? 'group' : /^\[project\.optional-dependencies\]/.test(line) ? 'extra' : undefined
+    const name = kind && line.match(/^([\w-]{1,40})[ \t]*=[ \t]*\[/)?.[1]
+    if (kind && name && APP_GROUP.test(name)) names[kind].push(name)
+  }
+  const args = [
+    ...(names.extra.length > 0 ? ['-r pyproject.toml', ...names.extra.map((name) => `--extra ${name}`)] : []),
+    ...names.group.map((name) => `--group ${name}`)
+  ]
+  return args.length > 0 ? { run: `pip install ${args.join(' ')}` } : undefined
 }
 
 const NOT_SCANNED = new Set(['node_modules', '.git', '.venv', 'venv', 'tests', 'test', 'docs', 'examples', 'build', 'dist', '__pycache__'])
@@ -194,18 +253,24 @@ export function streamlitStarts(checkout: string, deps: string): StartSpec[] {
 
 /**
  * The module `flask run` serves: `.flaskenv`'s FLASK_APP (Tamari), else a top-level script making the application
- * (flasky.py's `create_app`). Passed as FLASK_APP: Flask before 2.2 has no `--app`.
+ * (flasky.py's `create_app`), else a package making it in its `__init__.py` (Flask's own tutorial, cinemaempoa). Passed as FLASK_APP: Flask before 2.2 has no `--app`.
  */
 export function flaskApp(checkout: string, deps: string): string | undefined {
   if (!dependsOn(deps, 'flask')) return undefined
   const named = (readText(checkout, '.flaskenv') ?? '').match(/^[ \t]*FLASK_APP[ \t]*=[ \t]*["']?([\w./:-]+)/m)?.[1]
   if (named) return named
   const files = listDir(checkout)
-    .filter((e) => e.isFile() && e.name.endsWith('.py') && e.name !== 'setup.py')
+    .filter((e) => e.isFile() && e.name.endsWith('.py') && !NOT_RUN.test(e.name))
     .map((e) => e.name)
   const usual = ['wsgi.py', 'app.py', 'application.py', 'run.py']
-  return [...usual.filter((f) => files.includes(f)), ...files.filter((f) => !usual.includes(f))]
-    .find((f) => /\bFlask\(|\bcreate_app\(/.test(readText(checkout, f) ?? ''))
+  const makes = (file: string): boolean => /\bFlask\(|\bcreate_app\(/.test(readText(checkout, file) ?? '')
+  return (
+    [...usual.filter((f) => files.includes(f)), ...files.filter((f) => !usual.includes(f))].find(makes) ??
+    listDir(checkout)
+      .filter((e) => e.isDirectory() && /^[A-Za-z_]\w*$/.test(e.name) && !NOT_APPS.test(e.name))
+      .map((e) => e.name)
+      .find((name) => makes(`${name}/__init__.py`))
+  )
 }
 
 /** Where a FastAPI or Starlette application is usually made: file, module, folder to run from. */
