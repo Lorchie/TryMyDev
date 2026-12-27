@@ -34,6 +34,9 @@ updates that comment instead of adding another.
 The link opens a small page. Its "Open in TryMyDev" button fills in TryMyDev's address box. Nothing starts
 by itself: TryMyDev shows every command first, and the tester approves them.
 
+The page is hosted by TryMyDev: you have nothing to publish. Someone without TryMyDev finds the installer for
+their system there, with the steps to follow.
+
 The action checks out nothing and runs nothing from the pull request. It only reads the event and writes a
 comment.
 
