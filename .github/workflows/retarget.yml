@@ -16,12 +16,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          MESSAGE: >-
+            Thanks for the pull request! I changed its target from `main` to `dev`: work goes to `dev` first, and
+            `main` only receives release-ready code from there. Nothing to do on your side, unless GitHub now
+            shows a conflict.
         run: |
           numbers=$(gh api --paginate "repos/$REPO/pulls?state=open&base=main&per_page=100" \
             --jq '.[] | select((.head.ref == "dev" and .head.repo.full_name == env.REPO) | not) | .number')
           for number in $numbers; do
             if gh api -X PATCH "repos/$REPO/pulls/$number" -f base=dev --silent; then
               echo "Pull request #$number now goes to dev"
+              gh api "repos/$REPO/issues/$number/comments" -f body="$MESSAGE" --silent ||
+                echo "::warning::Pull request #$number moved, but the comment failed"
             else
               echo "::warning::Pull request #$number could not be sent to dev"
             fi
