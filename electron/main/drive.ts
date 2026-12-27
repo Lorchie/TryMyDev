@@ -346,6 +346,15 @@ export class Driver implements AppDriver {
     return window
   }
 
+  /** A name typed on a closed list, which takes the first option starting with it. */
+  private async typeAhead(window: number, name: string): Promise<void> {
+    for (const key of name) {
+      await this.cdp(window, 'Input.dispatchKeyEvent', { type: 'keyDown', key, text: key, unmodifiedText: key })
+      await this.cdp(window, 'Input.dispatchKeyEvent', { type: 'keyUp', key })
+    }
+    await sleep(SETTLE_MS)
+  }
+
   /**
    * Chooses an option of a list from the keyboard, as a person does: focused, then moved
    * with the arrows — a native list's popup is drawn outside the page and cannot be clicked.
@@ -356,6 +365,16 @@ export class Driver implements AppDriver {
     const { nodes } = await this.cdp<{ nodes: AXNode[] }>(window, 'Accessibility.getFullAXTree')
     const { options, current, index } = pickOption(nodes, backendNodeId, option)
     await this.cdp(window, 'DOM.focus', { backendNodeId })
+    // On macOS an arrow opens the list, a menu outside the page: the option's name is typed instead, which the
+    // closed list goes to.
+    if (process.platform === 'darwin') {
+      if (index !== current) await this.typeAhead(window, options[index].replace(/…$/, ''))
+      const { nodes: after } = await this.cdp<{ nodes: AXNode[] }>(window, 'Accessibility.getFullAXTree')
+      if (pickOption(after, backendNodeId, option).current !== index) {
+        throw new Error(`"${options[index]}" could not be chosen from the keyboard: another option starts the same way.`)
+      }
+      return { window, chosen: options[index] }
+    }
     if (current < 0) await this.key(window, parseKey('Home'))
     const from = current < 0 ? 0 : current
     const step = parseKey(index > from ? 'ArrowDown' : 'ArrowUp')
