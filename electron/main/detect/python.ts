@@ -151,29 +151,6 @@ export function pythonProject(checkout: string, named: string[] = []): PythonPro
   return { install, keys: [...new Set(files.flatMap((file) => withIncludes(checkout, file))), ...(existsSync(join(checkout, 'uv.lock')) ? ['uv.lock'] : [])] }
 }
 
-/** Dependency groups and extras named after an application, not after a developer's tools or one provider. */
-const APP_GROUP = /^(?:web|webui|website|app|server|gui|ui|demo)$/i
-
-/**
- * What pyproject.toml declares for its application apart from the package's own dependencies (nicegui's `website`
- * group, a `web` extra): one more install, for when the application does not start without it. The extras are read
- * from pyproject.toml, not from an editable install, which would tie a shared environment to one branch's folder.
- */
-export function declaredForApp(checkout: string): Step | undefined {
-  const names = { extra: [] as string[], group: [] as string[] }
-  let kind: keyof typeof names | undefined
-  for (const line of (readText(checkout, 'pyproject.toml') ?? '').split(/\r?\n/)) {
-    if (line.startsWith('[')) kind = /^\[dependency-groups\]/.test(line) ? 'group' : /^\[project\.optional-dependencies\]/.test(line) ? 'extra' : undefined
-    const name = kind && line.match(/^([\w-]{1,40})[ \t]*=[ \t]*\[/)?.[1]
-    if (kind && name && APP_GROUP.test(name)) names[kind].push(name)
-  }
-  const args = [
-    ...(names.extra.length > 0 ? ['-r pyproject.toml', ...names.extra.map((name) => `--extra ${name}`)] : []),
-    ...names.group.map((name) => `--group ${name}`)
-  ]
-  return args.length > 0 ? { run: `pip install ${args.join(' ')}` } : undefined
-}
-
 const NOT_SCANNED = new Set(['node_modules', '.git', '.venv', 'venv', 'tests', 'test', 'docs', 'examples', 'build', 'dist', '__pycache__'])
 
 /** How far the search for a package reading its own metadata goes: a stranger's tree, read before approval. */

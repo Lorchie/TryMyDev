@@ -4,7 +4,7 @@ import type { Fallback, Manifest, StartSpec, Step } from './types'
 import { type PackageJson, readText, INSIDE, readPackage, depsOf, listDir } from './detect/files'
 import { nodeVersion, withDependencyEngines, oldEnough, legacyOpenSsl } from './detect/node-version'
 import { LOCKFILE, INSTALL, Unsupported, packageManagerOf, listsBuilds, nestedProjects, toolOf } from './detect/package-manager'
-import { pythonVersion, PYTHON_ENTRIES, NOT_APPS, pythonPackages, pythonProject, pythonDeps, dependsOn, NOT_RUN, opensWindow, streamlitStarts, flaskApp, projectScripts, asgiStarts, declaredForApp } from './detect/python'
+import { pythonVersion, PYTHON_ENTRIES, NOT_APPS, pythonPackages, pythonProject, pythonDeps, dependsOn, NOT_RUN, opensWindow, streamlitStarts, flaskApp, projectScripts, asgiStarts } from './detect/python'
 import { type ReadmeHints, readmeHints } from './detect/readme'
 import { PRODUCTION, SERVES, frameworkDev, byRank, subdirs, workspaceStarts } from './detect/workspace'
 import { mobileProject } from './detect/mobile'
@@ -125,7 +125,6 @@ function detectHere(checkout: string, fallbackName: string): Manifest {
     'run' in start &&
     start.run === `${tool} run dev` &&
     SERVES.test(pkg.scripts?.dev ?? '')
-  const forApp = python ? declaredForApp(checkout) : undefined
   const node = pkg ? oldEnough(withDependencyEngines(nodeVersion(checkout, pkg), checkout, pkg), checkout, pkg) : undefined
   const env = {
     ...(pkg && legacyOpenSsl(checkout, pkg, node) ? { NODE_OPTIONS: '--openssl-legacy-provider' } : {}),
@@ -137,7 +136,7 @@ function detectHere(checkout: string, fallbackName: string): Manifest {
     // Passed as written: the Node runtime understands ranges such as ">=18".
     runtime: { ...(pkg ? { node } : {}), ...(python ? { python: pythonVersion(checkout) } : {}) },
     install,
-    ...(devFirst ? devServerFirst(build, start, others) : { build, start, ...fallbacksOf(build, start, others, forApp) }),
+    ...(devFirst ? devServerFirst(build, start, others) : { build, start, ...fallbacksOf(build, start, others) }),
     ...(Object.keys(env).length > 0 ? { env } : {}),
     cacheKeys: {
       ...(pkg && pm ? { node: [LOCKFILE[pm], ...subprojects.map((n) => `${n.dir}/${LOCKFILE[n.pm]}`)] } : {}),
@@ -306,13 +305,12 @@ function devServerFirst(build: Step[], start: StartSpec, others: StartSpec[]): P
 /**
  * The other starts after the build, then every start without it: a build failing at what starting does not
  * need — an installer for every architecture (actual), FreeTube's NSIS after its entry was written — is no
- * reason not to start. Last, the likeliest starts once more, with what the project declares for its application apart.
+ * reason not to start.
  */
-function fallbacksOf(build: Step[], first: StartSpec, others: StartSpec[], forApp?: Step): { fallbacks?: Fallback[] } {
+function fallbacksOf(build: Step[], first: StartSpec, others: StartSpec[]): { fallbacks?: Fallback[] } {
   const fallbacks: Fallback[] = [
     ...others.map((start) => ({ ...(build.length > 0 ? { build } : {}), start })),
-    ...(build.length > 0 ? [first, ...others].map((start) => ({ start })) : []),
-    ...(forApp ? [first, ...others].slice(0, 2).map((start) => ({ build: [...build, forApp], start })) : [])
+    ...(build.length > 0 ? [first, ...others].map((start) => ({ start })) : [])
   ]
   return fallbacks.length > 0 ? { fallbacks } : {}
 }

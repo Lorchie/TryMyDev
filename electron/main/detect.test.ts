@@ -312,19 +312,6 @@ describe('detectManifest — Python', () => {
     assert.deepEqual(m.env, { FLASK_APP: 'flaskr' })
   })
 
-  it("last tries with what the project declares for its application apart (nicegui's website group)", () => {
-    const pyproject = [
-      '[project]', 'name = "a"', 'dependencies = ["fastapi"]', '',
-      '[project.optional-dependencies]', 'web = ["jinja2"]', 'redis = ["redis"]', '',
-      '[dependency-groups]', 'dev = [', '  {include-group = "website"},', ']', 'website = [', '  "isort",', ']', '',
-      '[tool.x]', 'app = ["not a group"]'
-    ].join('\n')
-    const m = detectManifest(project({ 'pyproject.toml': pyproject, 'main.py': '' }), 'o/r')
-    assert.deepEqual(m.install, [{ run: 'pip install -r pyproject.toml' }])
-    assert.deepEqual(m.fallbacks, [{ build: [{ run: 'pip install -r pyproject.toml --extra web --group website' }], start: m.start }])
-    validate(JSON.stringify(m), 'detected')
-  })
-
   it('installs a pyproject.toml project, keyed on uv.lock too', () => {
     const m = detectManifest(
       project({ 'pyproject.toml': '[project]\ndependencies = ["fastapi"]', 'uv.lock': '', 'main.py': '' }),
