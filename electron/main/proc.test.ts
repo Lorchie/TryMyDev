@@ -487,6 +487,8 @@ setInterval(() => {}, 1000)`
     try {
       const started = await processStartTime(child.pid!)
       assert.ok(started !== undefined && Math.abs(started - before) < 30_000, `started at ${started}, launched at ${before}`)
+      // A relaunch is told from an older process within 1.5 s.
+      if (process.platform === 'linux') assert.ok(started > before - 500, `started at ${started}, launched at ${before}`)
     } finally {
       const closed = new Promise((resolve) => child.once('close', resolve))
       killTree(child)
