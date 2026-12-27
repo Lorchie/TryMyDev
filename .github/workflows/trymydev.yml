@@ -11,5 +11,5 @@ jobs:
     steps:
       # This repository runs its own copy, so a pull request changing the action tests it.
       # Other repositories use Lorchie/TryMyDev@main (docs/github-action.md).
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./
