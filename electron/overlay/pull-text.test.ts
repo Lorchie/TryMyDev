@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { assertLinear } from '../main/testing'
 import { checklist, parseInline, parsePullText, plain, safeHref, githubImage } from './pull-text'
 
 const TEMPLATE = `<!-- Describe your change. Do not remove this comment:
@@ -113,9 +114,7 @@ describe('parsePullText', () => {
 describe('parseInline', () => {
   it('reads a text full of unclosed marks quickly: a stranger could freeze the window with one', () => {
     for (const text of ['_a '.repeat(20_000), '~~a '.repeat(15_000), '** a '.repeat(12_000), '` a '.repeat(15_000)]) {
-      const start = performance.now()
-      parsePullText(text)
-      assert.ok(performance.now() - start < 500, `${text.slice(0, 4)}… took ${Math.round(performance.now() - start)} ms`)
+      assertLinear(text.slice(0, 4), text, parsePullText)
     }
   })
 
@@ -149,12 +148,7 @@ describe('parseInline', () => {
       address: `https://${'a.'.repeat(n / 2)}`,
       nested: Array.from({ length: 4000 }, (_, i) => `${' '.repeat(i % 40)}- [ ] [${'a'.repeat(8)}`).join('\n')
     }
-    for (const [name, text] of Object.entries(texts)) {
-      const start = performance.now()
-      parsePullText(text)
-      const took = performance.now() - start
-      assert.ok(took < 500, `${name} took ${Math.round(took)} ms`)
-    }
+    for (const [name, text] of Object.entries(texts)) assertLinear(name, text, parsePullText)
   })
 
   it('reads a heading with its closing marks, and keeps a # inside its words', () => {

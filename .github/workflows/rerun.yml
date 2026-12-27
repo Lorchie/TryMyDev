@@ -1,0 +1,28 @@
+name: Run again without a machine
+# GitHub sometimes finds no macOS machine: the job ends before its first step, and Tests is red though no test
+# failed. Those jobs are run again, up to three attempts in all. A job that started is never run again: its failure is real.
+on:
+  workflow_run:
+    workflows: [Tests]
+    types: [completed]
+permissions:
+  actions: write
+jobs:
+  rerun:
+    # A run stopped by a newer commit is "cancelled", not "failure".
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: repos/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}
+        run: |
+          never_started=$(gh api "$RUN/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.conclusion != "success")] | length > 0 and all(.steps | length == 0)')
+          if [ "$never_started" = true ]; then
+            gh api -X POST "$RUN/rerun-failed-jobs" --silent
+            echo "No machine was found: running those jobs again"
+          else
+            echo "A job started and failed: left red"
+          fi
