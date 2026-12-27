@@ -49,17 +49,22 @@
   .mark .ink { fill: var(--fg); }
   h1 { font-size: 20px; margin: 0 0 4px; overflow-wrap: anywhere; }
   .what { color: var(--muted); margin: 0 0 24px; overflow-wrap: anywhere; }
-  .open {
+  .open, .download {
     display: block;
     text-align: center;
     padding: 12px 16px;
     border-radius: 10px;
-    background: var(--blue);
-    color: #161513;
     font-weight: 600;
     text-decoration: none;
   }
-  .open:hover { filter: brightness(1.08); }
+  .open { background: var(--blue); color: #161513; }
+  .download { border: 1px solid var(--blue); color: var(--fg); }
+  .first { margin-top: 24px; padding-top: 24px; border-top: 1px solid var(--line); }
+  h2 { font-size: 16px; margin: 0 0 12px; }
+  ol { margin: 16px 0 0; padding-left: 20px; color: var(--muted); font-size: 14px; }
+  li { margin-top: 6px; }
+  li strong { color: var(--fg); }
+  .open:hover, .download:hover { filter: brightness(1.08); }
   .open:focus-visible, a:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
   p.note { color: var(--muted); font-size: 14px; margin: 16px 0 0; }
   a { color: var(--blue); }
@@ -83,7 +88,35 @@
     <p class="what" id="kind"></p>
     <a class="open" id="open" href="#">Open in TryMyDev</a>
     <p class="note">TryMyDev fills in this address and shows every command before anything runs. Nothing starts until you approve.</p>
-    <p class="note">Nothing happened? <a href="https://github.com/Lorchie/TryMyDev/releases/latest" rel="noopener noreferrer">Don't have TryMyDev? Download it</a>.</p>
+    <div class="first">
+      <h2>First time? Get TryMyDev</h2>
+      <div data-os="windows" hidden>
+        <a class="download" href="https://github.com/Lorchie/TryMyDev/releases/latest/download/TryMyDev-Setup.exe" rel="noopener noreferrer">Download TryMyDev for Windows</a>
+        <ol>
+          <li>Open the downloaded file. If Windows says it protected your PC, click <strong>More info</strong>, then <strong>Run anyway</strong>: TryMyDev is not signed yet.</li>
+          <li>Follow the installer.</li>
+          <li>Come back to this page and click <strong>Open in TryMyDev</strong>.</li>
+        </ol>
+      </div>
+      <div data-os="mac" hidden>
+        <a class="download" href="https://github.com/Lorchie/TryMyDev/releases/latest/download/TryMyDev-arm64.dmg" rel="noopener noreferrer">Download TryMyDev for macOS (Apple Silicon)</a>
+        <ol>
+          <li>Open the downloaded file and drag TryMyDev into Applications.</li>
+          <li>Open it once. If macOS blocks it, go to System Settings → Privacy &amp; Security and click <strong>Open Anyway</strong>: TryMyDev is not signed yet.</li>
+          <li>Come back to this page and click <strong>Open in TryMyDev</strong>.</li>
+        </ol>
+      </div>
+      <div data-os="linux" hidden>
+        <a class="download" href="https://github.com/Lorchie/TryMyDev/releases/latest/download/TryMyDev.AppImage" rel="noopener noreferrer">Download TryMyDev for Linux</a>
+        <ol>
+          <li>Make the downloaded file executable: <code>chmod +x TryMyDev.AppImage</code></li>
+          <li>Open it once.</li>
+          <li>Come back to this page and click <strong>Open in TryMyDev</strong>.</li>
+        </ol>
+      </div>
+      <p class="note" data-os="other" hidden>TryMyDev runs on a computer. Open this page on Windows, macOS or Linux.</p>
+      <p class="note">All systems: <a href="https://github.com/Lorchie/TryMyDev/releases/latest/download/TryMyDev-Setup.exe" rel="noopener noreferrer">Windows</a> · <a href="https://github.com/Lorchie/TryMyDev/releases/latest/download/TryMyDev-arm64.dmg" rel="noopener noreferrer">macOS</a> · <a href="https://github.com/Lorchie/TryMyDev/releases/latest/download/TryMyDev.AppImage" rel="noopener noreferrer">Linux</a> · <a href="https://github.com/Lorchie/TryMyDev" rel="noopener noreferrer">What is TryMyDev?</a></p>
+    </div>
   </section>
 
   <section id="invalid" hidden>

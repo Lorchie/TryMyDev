@@ -42,6 +42,16 @@
     document.title = name + ' · Try in TryMyDev';
   }
 
+  // An iPad says it is a Mac; only its touch screen tells.
+  function system() {
+    var agent = navigator.userAgent;
+    if (/Android|iPhone|iPad|iPod/.test(agent) || (/Macintosh/.test(agent) && navigator.maxTouchPoints > 1)) return 'other';
+    if (/Windows/.test(agent)) return 'windows';
+    if (/Macintosh/.test(agent)) return 'mac';
+    return /Linux|X11/.test(agent) ? 'linux' : 'other';
+  }
+
+  document.querySelector('[data-os="' + system() + '"]').hidden = false;
   window.addEventListener('hashchange', show);
   show();
 })();
