@@ -12,8 +12,21 @@ permissions:
   contents: write
 
 jobs:
+  # A TryMyDev built from another version than its tag would announce that tag as an update for ever.
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(jq -r .version package.json)
+          [ "$TAG" = "v$version" ] || { echo "::error::The tag is $TAG but package.json says $version"; exit 1; }
+
   # Nothing is published unless the tests pass on the three systems. A runner GitHub never gave: re-run the failed jobs.
   tests:
+    needs: version
     uses: ./.github/workflows/test.yml
     permissions:
       contents: read
@@ -23,8 +36,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # A draft until the three installers are attached: published before, the README's downloads would answer 404.
       - name: Create the release
-        run: gh release create "${{ github.ref_name }}" --title "TryMyDev ${{ github.ref_name }}" --generate-notes --latest --repo "${{ github.repository }}"
+        run: gh release create "${{ github.ref_name }}" --title "TryMyDev ${{ github.ref_name }}" --generate-notes --draft --repo "${{ github.repository }}"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -62,5 +76,14 @@ jobs:
       - name: Attach the installer to the release
         shell: bash
         run: gh release upload "${{ github.ref_name }}" ${{ matrix.assets }} --repo "${{ github.repository }}" --clobber
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the release
+        run: gh release edit "${{ github.ref_name }}" --draft=false --latest --repo "${{ github.repository }}"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

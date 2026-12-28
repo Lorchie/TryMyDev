@@ -32,7 +32,7 @@
     "@vitejs/plugin-react": "^4.3.4",
     "corepack": "^0.36.0",
     "cross-env": "^10.1.0",
-    "electron": "^42.4.1",
+    "electron": "^45.8.2",
     "electron-builder": "^26.15.3",
     "electron-vite": "^5.0.0",
     "npm": "^11.19.1",

@@ -338,7 +338,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, home: string)
   // A public issue: the masked report in the form, or in the clipboard when the address cannot hold it all.
   handle('report:openIssue', async (key: string) => {
     const { url, full, reported } = await failureIssue(key, jobs.lastFailure(key))
-    if (full) clipboard.writeText(full)
+    if (full) await clipboard.writeText(full)
     openExternalSafely(url)
     return { reported, copied: full !== undefined }
   })
@@ -353,11 +353,11 @@ export function registerIpc(getWindow: () => BrowserWindow | null, home: string)
 
   // External AI: the configuration of each MCP client goes to the clipboard, with the token; the window gets none.
   handle('external:clients', () => CLIENTS)
-  handle('external:copy', (id: unknown) => {
+  handle('external:copy', async (id: unknown) => {
     if (!isClient(id)) throw new Error(`Unknown client: ${String(id)}`)
     const token = agentToken()
     if (!token) throw new Error('Agent access is off: switch it on first.')
-    clipboard.writeText(clientConfig(id, token))
+    await clipboard.writeText(clientConfig(id, token))
   })
 
   handle('branches:shortcut', (key: string) => {
@@ -415,8 +415,8 @@ export function registerIpc(getWindow: () => BrowserWindow | null, home: string)
     nativeTheme.themeSource = setTheme(value)
     return settings()
   })
-  handle('settings:renewAgentToken', () => {
-    clipboard.writeText(claudeCommand(renewAgentToken()))
+  handle('settings:renewAgentToken', async () => {
+    await clipboard.writeText(claudeCommand(renewAgentToken()))
   })
 
   // The folder is found from the registry, never built from what the window sends.
