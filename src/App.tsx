@@ -69,7 +69,6 @@ function queueApproval(queue: PendingApproval[], next: { key: string; approval: 
   return queue.map((current, i) => (i === at ? { ...entry, replaced: at === 0 } : current))
 }
 
-/** Projects measured to start unattended, one of each kind: they only fill the Add box. */
 /** What to do with the downloaded file, per system. */
 const INSTALL_UPDATE: Record<string, string> = {
   win32: 'Open the downloaded file: it closes TryMyDev and replaces this version.',
@@ -77,6 +76,7 @@ const INSTALL_UPDATE: Record<string, string> = {
   linux: 'Quit TryMyDev, make the downloaded file executable and use it in place of this one.'
 }
 
+/** Projects measured to start unattended, one of each kind: they only fill the Add box. */
 const EXAMPLES = [
   { name: 'Excalidraw', kind: 'Web app · Vite', url: 'https://github.com/excalidraw/excalidraw' },
   { name: 'Heynote', kind: 'Desktop app · Electron', url: 'https://github.com/heyman/heynote' },
