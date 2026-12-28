@@ -1,11 +1,12 @@
 name: Tests
 
-# A pull request is tested once, on its own; main after each merge; a tag by the Release workflow, which
-# calls this one and publishes nothing unless it passes.
+# Pull requests to main are tested, those to dev are not; so is main after each merge, and a tag by the
+# Release workflow, which calls this one and publishes nothing unless it passes.
 on:
   push:
     branches: [main]
   pull_request:
+    branches: [main]
   workflow_call:
 
 permissions:
