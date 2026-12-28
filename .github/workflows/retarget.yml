@@ -1,8 +1,13 @@
 name: Pull requests go to dev
-# main is the default branch, for visitors, so GitHub offers it as the target. Only dev goes to main.
-# On a schedule: GitHub blocks pull_request_target on public repositories, and a fork's own events get a
-# read-only token. Nothing from a pull request is checked out or run.
+# main is the default branch, for visitors, so GitHub offers it as the target. Only this repository's dev and
+# hotfix/ branches go to main. Runs once a pull request's "Try in TryMyDev" has, and daily in case that was
+# missed (GitHub may skip a scheduled run). Not on the pull request itself: GitHub blocks pull_request_target
+# on public repositories, and a fork's own events get a read-only token. Nothing from a pull request is
+# checked out or run.
 on:
+  workflow_run:
+    workflows: [Try in TryMyDev]
+    types: [completed]
   schedule:
     - cron: '17 5 * * *'
   workflow_dispatch:
@@ -22,7 +27,7 @@ jobs:
             shows a conflict.
         run: |
           numbers=$(gh api --paginate "repos/$REPO/pulls?state=open&base=main&per_page=100" \
-            --jq '.[] | select((.head.ref == "dev" and .head.repo.full_name == env.REPO) | not) | .number')
+            --jq '.[] | select((.head.repo.full_name == env.REPO and (.head.ref == "dev" or (.head.ref | startswith("hotfix/")))) | not) | .number')
           for number in $numbers; do
             if gh api -X PATCH "repos/$REPO/pulls/$number" -f base=dev --silent; then
               echo "Pull request #$number now goes to dev"
